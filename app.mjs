@@ -25,6 +25,9 @@ let data=j.data.candles.map(x=>[x[0].slice(0,10),...x.slice(1,6),null]).reverse(
 return {data,price:data.at(-1)[4],date:data.at(-1)[0],prev:data.at(-2)?.[4],source:'Upstox daily'}}
 export default {async fetch(request,env){
 let url=new URL(request.url),s=(url.searchParams.get('q')||'').trim().toUpperCase()
+if(url.pathname==='/company')return json(validTicker(s)?await companyReport(s):{})
+if(url.pathname==='/money')return json(await moneyReports())
+if(url.pathname==='/filings')return json(validTicker(s)?await symbolFilings(s):{})
 if(url.pathname==='/announcements')return json(await exchangeNotices())
 if(url.pathname==='/radar')return radarFeed()
 if(url.pathname==='/radar-history')return validTicker(s)?radarHistory(s):json({a:[]})
@@ -514,14 +517,7 @@ function cachedNotice(){
  noticeTask=(async()=>{
  try{
  const payload=await(await fetchData('https://www.nseindia.com/api/corporate-announcements?index=equities')).json()
- const rows=[]
- for(const x of payload){
- const s=x.symbol,stamp=x.an_dt||x.sort_date
- if(!s||!stamp||!validTicker(s))continue
- const time=Date.parse(stamp.replace('T',' ')+' GMT+0530')
- if(!Number.isFinite(time))continue
- rows.push({s,time,id:String(x.seq_id||x.attchmntFile||s+stamp+x.desc).slice(0,220),title:String(x.desc||x.attchmntText||'NSE filing').slice(0,140)})
- }
+ const rows=payload.map(filingRow).filter(Boolean)
  rows.sort((a,b)=>b.time-a.time)
  console.log('NSE announcement records '+rows.length)
  return {rows,error:!rows.length}
@@ -530,3 +526,140 @@ function cachedNotice(){
  return noticeTask
 }
 if(globalThis.process?.env?.RENDER==='true')exchangeNotices()
+
+const intelJobs=new Map()
+function intelCached(key,fn,ttl=900000){
+ const old=intelJobs.get(key)
+ if(old&&old.until>Date.now())return old.value
+ if(intelJobs.size>100)intelJobs.delete(intelJobs.keys().next().value)
+ const value=fn().catch(()=>{intelJobs.delete(key);return {unavailable:true}})
+ intelJobs.set(key,{value,until:Date.now()+ttl})
+ return value
+}
+function cleanIntel(t){
+ return String(t??'').replace(/<[^>]*>/g,' ').replace(/&(?:nbsp|#160);/g,' ').replace(/&amp;/g,'&').replace(/&#39;|&apos;/g,"'").replace(/&quot;/g,'"').replace(/&#(\d{1,5});/g,(_,n)=>String.fromCharCode(+n)).replace(/\s+/g,' ').trim()
+}
+const intelNum=t=>{
+ const v=String(t??'').replace(/[,%₹\s]/g,'')
+ return v&&Number.isFinite(Number(v))?Number(v):null
+}
+function financialTables(html){
+ const data={}
+ for(const k of ['quarters','profit-loss','balance-sheet','cash-flow','ratios','shareholding']){
+ const area=html.split('id="'+k+'"')[1]?.split('</section>')[0]
+ if(!area)continue
+ const table=area.match(/<table\b[^>]*>([\s\S]*?)<\/table>/i)?.[1]||''
+ const rows=[...table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(r=>[...r[1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map(c=>cleanIntel(c[1]).replace(/\s*\+$/,''))).filter(r=>r.length>1)
+ if(rows.length>1)data[k]={periods:rows[0].slice(1),rows:rows.slice(1).map(([name,...cells])=>[name,...cells.map(intelNum)])}
+ }
+ const stats={}
+ for(const l of (html.split('id="top-ratios"')[1]||'').split('</ul>')[0].matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)){
+ const title=cleanIntel(l[1].match(/class="name"[^>]*>([\s\S]+?)<\/span>/)?.[1])
+ const value=intelNum(cleanIntel(l[1].match(/class="number"[^>]*>([\s\S]*?)<\/span>/)?.[1]))
+ if(title&&value!=null)stats[title]=value
+ }
+ const about=cleanIntel(html.match(/class="company-profile"[^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/)?.[1]||html.match(/>About<\/div>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/)?.[1])
+ return {data,stats,description:about.split(/\s+/).slice(0,23).join(' ')+(about.split(/\s+/).length>23?'…':'')}
+}
+async function companyReport(s){
+ return intelCached('company:'+s,async()=>{
+ const info={}
+ await Promise.allSettled([
+ (async()=>{
+ for(const suffix of ['consolidated/','']){
+ const url='https://www.screener.in/company/'+encodeURIComponent(s)+'/'+suffix
+ try{
+ const page=await fetch(url,{signal:AbortSignal.timeout(9000),headers:{Accept:'text/html'}})
+ if(!page.ok)continue
+ const result=financialTables(await page.text())
+ if(Object.keys(result.data).length){Object.assign(info,result,{url:page.url||url,basis:(page.url||url).includes('consolidated')?'Consolidated':'Standalone'});break}
+ }catch{}
+ }
+ })(),
+ (async()=>{
+ const q=await(await fetchData('https://www.nseindia.com/api/quote-equity?symbol='+encodeURIComponent(s))).json()
+ info.industry=q.industryInfo?.basicIndustry||q.info?.industry
+ info.sector=q.industryInfo?.sector
+ info.name=q.info?.companyName
+ info.listed=q.metadata?.listingDate
+ info.pe=intelNum(q.metadata?.pdSymbolPe)
+ info.asOf=q.metadata?.lastUpdateTime
+ })(),
+ (async()=>{
+ const row=(await master()).find(x=>x[0]===s)
+ if(row){info.company=row[1];info.listing=row[3]}
+ })()
+ ])
+ return {...info,checked:Date.now()}
+ },3600000)
+}
+function safeFiling(value){
+ try{if(!value)return ''
+ const u=new URL(value,'https://www.nseindia.com')
+ return u.protocol==='https:'&&/(^|\.)nseindia\.com$/i.test(u.hostname)?u.href:''
+ }catch{return ''}
+}
+function intelDay(d){
+ const v=String(d||'').trim().split(/[ T]/)[0]
+ const t=Date.parse(v.match(/^\d\d-\d\d-\d{4}$/)?v.split('-').reverse().join('-'):v)
+ return Number.isFinite(t)?new Date(t).toISOString().slice(0,10):''
+}
+function filingRow(x){
+ const s=x.symbol,stamp=x.an_dt||x.sort_date
+ if(!s||!stamp||!validTicker(s))return
+ const time=Date.parse(String(stamp).replace(/(\d)T(\d)/,'$1 $2')+' GMT+0530')
+ if(!Number.isFinite(time))return
+ return {s,time,id:String(x.seq_id||x.attchmntFile||s+stamp+x.desc).slice(0,220),title:cleanIntel(x.desc||'NSE filing').slice(0,180),body:cleanIntel(x.attchmntText||x.attchmntDesc).slice(0,1200),url:safeFiling(x.attchmntFile)}
+}
+async function symbolFilings(s){
+ return intelCached('filings:'+s,async()=>{
+ const base='https://www.nseindia.com/api/corporate-announcements?index=equities&symbol='+encodeURIComponent(s)
+ const days=n=>date(Date.now()/1000-n*86400).split('-').reverse().join('-')
+ for(const url of [base+'&from_date='+days(360)+'&to_date='+days(0),base]){
+ try{
+ const payload=await(await fetchData(url)).json()
+ const rows=payload.map(filingRow).filter(x=>x&&x.s===s).sort((a,b)=>b.time-a.time)
+ if(rows.length)return {rows:rows.slice(0,250)}
+ }catch{}
+ }
+ return {rows:(await exchangeNotices()).rows.filter(x=>x.s===s),limited:true}
+ },180000)
+}
+function dealRows(raw,type){
+ if(!Array.isArray(raw))return []
+ return raw.map(x=>({s:x.symbol||x.BD_SYMBOL,date:intelDay(x.date||x.BD_DT_DATE||x.tradeDate),name:cleanIntel(x.clientName||x.BD_CLIENT_NAME||x.client),side:x.buySell||x.BD_BUY_SELL||x.buySellIndicator||x.buyOrSell,qty:intelNum(x.qty||x.BD_QTY_TRD||x.quantityTraded||x.quantity),price:intelNum(x.watp||x.BD_TP_WATP||x.tradePrice||x.price),type})).filter(x=>x.s&&validTicker(x.s)&&x.date)
+}
+async function moneyReports(){
+ return intelCached('money',async()=>{
+ const result={flows:[],deals:[],insiders:[],offers:[],missing:[],checked:Date.now()}
+ const base='https://www.nseindia.com/api/'
+ await pool([
+ ['FII/DII','fiidiiTradeReact',x=>result.flows=x.map(r=>({date:intelDay(r.date),category:r.category,buy:intelNum(r.buyValue),sell:intelNum(r.sellValue),net:intelNum(r.netValue)})).filter(x=>x.date&&x.category)],
+ ['Large deals','snapshot-capital-market-largedeal',x=>{
+ result.deals=[...dealRows(x.BULK_DEALS_DATA||x.bulkDeals,'Bulk'),...dealRows(x.BLOCK_DEALS_DATA||x.blockDeals,'Block')]
+ }],
+ ['Insiders','corporates-pit?index=equities',x=>{
+ result.insiders=(x.data||x).map(r=>({s:r.symbol,date:intelDay(r.acqtoDt||r.acqfromDt||r.date),published:intelDay(r.date||r.broadcastDate),name:cleanIntel(r.acqName||r.name),role:r.personCategory||r.acqCategory,side:r.tdpTransactionType||r.transactionType,qty:intelNum(r.secAcq),value:intelNum(r.secVal),url:safeFiling(r.attchmnt||r.attachment)})).filter(r=>r.s&&validTicker(r.s)).slice(0,600)
+ }],
+ ...['upcoming','current','past'].map(k=>['IPO '+k,'ipo-'+k+'-issue',x=>{
+ for(const r of x.data||x){
+ const s=r.symbol||r.Symbol||'',title=cleanIntel(r.companyName||r.company||s)
+ for(const [type,d] of [['IPO opens',r.issueStartDate],['IPO closes',r.issueEndDate],['Listing',r.listingDate]])if(intelDay(d))result.offers.push({s,title,date:intelDay(d),type})
+ }
+ }])
+ ],3,async ([label,path,apply])=>{
+ try{const data=await(await fetchData(base+path)).json();apply(data)
+ if(globalThis.process?.env?.RENDER==='true'&&['Large deals','Insiders','IPO upcoming'].includes(label)){
+ const first=Object.values(data).find(Array.isArray)?.[0]||data[0]
+ console.log('Report schema '+label+' '+Object.keys(data).slice(0,6).join(',')+' '+Object.keys(first||{}).slice(0,38).join(','))
+ }
+ }catch{result.missing.push(label)}
+ })
+ return result
+ })
+}
+async function intelligenceProbe(){
+ const [f,m,a]=await Promise.all([companyReport('BEL'),moneyReports(),symbolFilings('BEL')])
+ console.log('Stock reports '+JSON.stringify([Object.keys(f.data||{}),Object.keys(f.stats||{}),!!f.description,!!f.industry,m.flows?.length,m.deals?.length,m.insiders?.length,m.offers?.length,m.missing,a.rows?.length,!!a.rows?.[0]?.url]))
+}
+if(globalThis.process?.env?.RENDER==='true')intelligenceProbe().catch(()=>{})
