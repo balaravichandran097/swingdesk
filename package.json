@@ -1,1 +1,16 @@
-{"name":"swingdesk","private":true,"type":"module","engines":{"node":"24.x"},"scripts":{"start":"node server.mjs","test":"node --check app.mjs && node --check server.mjs"}}
+{
+  "name": "swingdesk",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --check app.mjs && node --check server.mjs",
+    "pretest": "npm install --ignore-scripts --no-audit --no-fund"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}
