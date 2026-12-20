@@ -21,19 +21,23 @@ async function database(){
  pool??=new Pool({connectionString:url.href,ssl:{rejectUnauthorized:true},max:3,connectionTimeoutMillis:10000,idleTimeoutMillis:15000,query_timeout:12000})
  pool.on('error',()=>console.warn('Database disconnected'))
  }
- init??=pool.query('CREATE TABLE IF NOT EXISTS swingdesk_v1 (account text PRIMARY KEY, version integer NOT NULL, payload text NOT NULL, updated timestamptz DEFAULT now())').catch(e=>{init=null;throw e})
+ init??=initialize().catch(e=>{init=null;throw e})
  await init
  return pool
 }
 const cloudReady=!!process.env.DATABASE_URL&&key.length===32
-if(cloudReady)database().then(()=>console.log('Portfolio database ready')).catch(()=>console.warn('Portfolio database unavailable'))
-async function cloud({op,id,version,data,label}){
+function startDB(){if(cloudReady)database().then(()=>console.log('Portfolio database ready')).catch(()=>console.warn('Portfolio database unavailable'))}
+async function cloud({op,id,version,data,label},uid){
  if(!cloudReady)return {error:'Set DATABASE_URL in Render to enable encrypted backups.'}
- if(!/^(desk3|portfolio\.[a-f0-9-]{36})$/.test(id))return {error:'Invalid account'}
+ if(typeof id!=='string'||!/^(desk3|portfolio\.[a-f0-9-]{36})$/.test(id))return {error:'Invalid account'}
  const pg=await database()
+ const prefix=uid===owner?'':uid+':'
+ id=prefix+id
  if(op==='list'){
- const list=await pg.query('SELECT account, version, updated FROM swingdesk_v1 ORDER BY updated DESC')
- return {items:list.rows}
+ const list=await pg.query(`SELECT account, version, updated FROM swingdesk_v1
+ WHERE CASE WHEN $1::text='' THEN position(':' in account)=0 ELSE starts_with(account,$1) END
+ ORDER BY updated DESC`,[prefix])
+ return {items:list.rows.map(r=>({...r,account:r.account.slice(prefix.length)}))}
  }
  if(op==='read'){
  const {rows:[row]}=await pg.query('SELECT * FROM swingdesk_v1 WHERE account=$1',[id])
@@ -49,19 +53,102 @@ import {createServer} from 'node:http'
 import {timingSafeEqual,createHash} from 'node:crypto'
 import app from './app.mjs'
 
-const password=process.env.SWINGDESK_PASSWORD
-if(!password || password.length<16) throw new Error('Set SWINGDESK_PASSWORD to a strong password of at least 16 characters.')
-const digest=x=>createHash('sha256').update(x).digest()
-const expected=digest(password)
-const sessions=new Map(),attempts=new Map(),life=12*60*60*1000
+import {scrypt,randomUUID} from 'node:crypto'
+import {promisify} from 'node:util'
+const derive=promisify(scrypt)
+const digest=x=>createHash('sha256').update(x).digest('hex')
+const owner='00000000-0000-4000-8000-000000000001'
+const attempts=new Map(),life=12*60*60*1000
 const authCookie='__Host-swingdesk'
 const cookie=(name,value,seconds)=>name+'='+value+'; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age='+seconds
 const clearBroker=[cookie('__Host-swingkite','',0),cookie('__Host-kstart','',0)]
+const clearSession=[cookie(authCookie,'',0),...clearBroker]
+const token=()=>randomBytes(32).toString('base64url')
+const validPass=p=>typeof p==='string'&&[...p].length>=15&&p.length<=256
+const secretHash=async(p,salt=randomBytes(16).toString('hex'))=>{
+ const hash=await derive(p,salt,64,{N:32768,r:8,p:3,maxmem:64*1024*1024})
+ return salt+'.'+hash.toString('hex')
+}
+async function matches(p,stored){
+ const candidate=await secretHash(p,stored?.split('.')[0])
+ return !!stored&&timingSafeEqual(Buffer.from(candidate),Buffer.from(stored))
+}
+async function initialize(){
+ await pool.query(`CREATE TABLE IF NOT EXISTS swingdesk_v1(account text PRIMARY KEY,version integer NOT NULL,payload text NOT NULL,updated timestamptz DEFAULT now());
+ CREATE TABLE IF NOT EXISTS desk_users(id uuid PRIMARY KEY, username text UNIQUE NOT NULL, password_hash text NOT NULL,recovery_hash text, epoch integer NOT NULL DEFAULT 0, created timestamptz DEFAULT now());
+ CREATE TABLE IF NOT EXISTS desk_sessions(token_hash text PRIMARY KEY, user_id uuid NOT NULL REFERENCES desk_users(id), epoch integer NOT NULL,expires timestamptz NOT NULL);
+ CREATE INDEX IF NOT EXISTS desk_sessions_user ON desk_sessions(user_id)`)
+ const check=await pool.query('SELECT id FROM desk_users WHERE username=$1',['swingdesk'])
+ if(!check.rowCount){
+ const p=process.env.SWINGDESK_PASSWORD
+ if(!p||p.length<16)throw Error('Owner initialization required')
+ await pool.query('INSERT INTO desk_users(id,username,password_hash) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',[owner,'swingdesk',await secretHash(p)])
+ }else if(check.rows[0].id!==owner)throw Error('Owner mismatch')
+ console.log('Neon authentication ready')
+}
 setInterval(()=>{
- const now=Date.now()
- for(const [id,until] of sessions)if(until<=now)sessions.delete(id)
- for(const [ip,a] of attempts)if(a.until<=now)attempts.delete(ip)
+ for(const [ip,a] of attempts)if(a.until<=Date.now())attempts.delete(ip)
 },60000).unref()
+const send=(res,status,obj,cookies)=>{
+ if(cookies)res.setHeader('Set-Cookie',cookies)
+ res.writeHead(status,{'Content-Type':'application/json'})
+ res.end(obj?JSON.stringify(obj):undefined)
+}
+const failure=(res,status,error)=>send(res,status,{error})
+let pending=0
+async function credentials(req,res,id,session){
+ const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress).split(',').at(-1).trim()
+ const rate=ip+':'+req.url,now=Date.now()
+ let a=attempts.get(rate)
+ if(!a||a.until<=now)a={count:0,until:now+300000}
+ if(++a.count>10||pending>=3)return failure(res,429,'Too many requests. Try again in a few minutes.')
+ attempts.set(rate,a)
+ pending++
+ try{
+ let bytes=0,chunks=[]
+ for await(const chunk of req){bytes+=chunk.length;if(bytes>8192)return failure(res,413,'Input too long.');chunks.push(chunk)}
+ const body=new URLSearchParams(Buffer.concat(chunks).toString())
+ const username=session?.username||(body.get('username')||'').trim().toLowerCase()
+ const password=body.get('password')||'',newPass=body.get('newPassword')||''
+ const pg=await database()
+ const recovery=token()
+ if(req.url==='/register'){
+ if(!/^[a-z0-9][a-z0-9_.-]{2,31}$/.test(username)||username==='swingdesk')return failure(res,400,'Choose another username of 3–32 letters, numbers, dots, dashes or underscores.')
+ if(!validPass(password))return failure(res,400,'Use 15–256 characters.')
+ const result=await pg.query('INSERT INTO desk_users(id,username,password_hash,recovery_hash) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING',[randomUUID(),username,await secretHash(password),digest(recovery)])
+ return result.rowCount?send(res,201,{recovery}):failure(res,409,'Username unavailable.')
+ }
+ if(req.url==='/reset'){
+ if(!validPass(newPass))return failure(res,400,'Use 15–256 characters.')
+ const result=await pg.query('UPDATE desk_users SET password_hash=$1,recovery_hash=$2,epoch=epoch+1 WHERE username=$3 AND recovery_hash=$4',[await secretHash(newPass),digest(recovery),username,digest((body.get('code')||'').trim())])
+ return result.rowCount?send(res,200,{recovery},clearSession):failure(res,400,'Username or recovery code is incorrect.')
+ }
+ const {rows:[user]}=await pg.query('SELECT id,password_hash,epoch FROM desk_users WHERE username=$1',[username])
+ if(!await matches(password,user?.password_hash))return failure(res,401,'Incorrect username or password.')
+ if(req.url==='/login'){
+ const value=token()
+ const result=await pg.query("INSERT INTO desk_sessions(token_hash,user_id,epoch,expires) SELECT $1,id,epoch,now()+interval '12 hours' FROM desk_users WHERE id=$2 AND epoch=$3",[digest(value),user.id,user.epoch])
+ if(!result.rowCount)return failure(res,401,'Sign in again.')
+ await pg.query('DELETE FROM desk_sessions WHERE token_hash=$1 OR (user_id=$2 AND (expires<=now() OR epoch<>$3))',[digest(id),user.id,user.epoch])
+ attempts.delete(rate)
+ return send(res,204,null,[cookie(authCookie,value,life/1000),...clearBroker])
+ }
+ if(!session||user.id!==session.id||user.epoch!==session.epoch)return failure(res,401,'Sign in again.')
+ if(req.url==='/recovery'){
+ const result=await pg.query('UPDATE desk_users SET recovery_hash=$1 WHERE id=$2 AND epoch=$3',[digest(recovery),user.id,user.epoch])
+ return result.rowCount?send(res,200,{recovery}):failure(res,401,'Sign in again.')
+ }
+ if(!validPass(newPass)||newPass===password)return failure(res,400,'Choose a different password of 15–256 characters.')
+ const result=await pg.query('UPDATE desk_users SET password_hash=$1,recovery_hash=$2,epoch=epoch+1 WHERE id=$3 AND epoch=$4',[await secretHash(newPass),digest(recovery),user.id,user.epoch])
+ return result.rowCount?send(res,200,{recovery},clearSession):failure(res,401,'Sign in again.')
+ }finally{pending--}
+}
+async function readSession(id){
+ if(!/^[A-Za-z0-9_-]{43}$/.test(id))return
+ const pg=await database()
+ const {rows:[session]}=await pg.query('SELECT u.id,u.username,u.epoch,u.recovery_hash IS NOT NULL AS recovery,s.expires FROM desk_sessions s JOIN desk_users u ON s.user_id=u.id AND u.epoch=s.epoch WHERE s.token_hash=$1 AND s.expires>now()',[digest(id)])
+ return session
+}
 const loginPage=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · SwingDesk</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font:15px system-ui,sans-serif;background:#090c11;color:#f2f4fa;min-height:100svh;display:grid;place-items:center;padding:20px;--card:#11151d;--line:#2b3343;--muted:#aab5c6;--accent:#aaa7ff;--field:#0b0f16;color-scheme:dark}
@@ -70,89 +157,112 @@ main{width:min(100%,398px);padding:clamp(22px,5vw,36px);border:1px solid var(--l
 header{display:flex;align-items:center;gap:11px;font-size:21px;font-weight:750;letter-spacing:-.7px}svg{color:var(--accent)}
 h1{font-size:26px;letter-spacing:-.8px;margin:32px 0 6px}p,small{color:var(--muted);margin:0;line-height:1.5}label{display:block;margin:20px 0 7px;font-weight:550;font-size:14px}
 input,button{width:100%;border-radius:9px;font:inherit;padding:12px 13px;border:1px solid var(--line);color:inherit;background:var(--field)}button{background:#6859db;color:white;border:0;cursor:pointer;margin:20px 0 14px;font-weight:650}button:disabled{opacity:.65}input:focus-visible,button:focus-visible{outline:2px solid var(--accent)}#error{color:#fc6878;margin-top:12px}.light #error{color:#b3203d}#error:empty{display:none}
-</style><body><main>
+nav{display:flex;justify-content:space-between;gap:10px}nav button{color:var(--accent);background:none;padding:2px 0;width:auto;margin:0 0 15px;font-size:14px}#key{font:13px monospace}button:focus-visible{outline-offset:3px}</style><body><main>
 <header><svg width="33" height="33" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="currentColor" opacity=".13"/><path d="M6 22l7-9 5 5 8-10m-7 0h7v7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>SwingDesk</header>
-<h1>Sign in</h1><p>Access your private trading dashboard.</p>
+<h1 id="heading">Sign in</h1><p id="intro">Access your private trading dashboard.</p>
 <form method="post" action="/login">
-<label for="user">Username</label><input id="user" name="username" autocomplete="username" value="swingdesk" required>
-<label for="pass">Password</label><input id="pass" type="password" name="password" autocomplete="current-password" required autofocus>
-<p role="alert" id="error"></p><button>Sign in</button></form>
-<small>Use your SwingDesk password. Zerodha sign-in is separate.</small></main>
+<label for="user">Username</label><input id="user" name="username" autocomplete="username" maxlength="32" required autofocus>
+<div id="codeRow" hidden><label for="code">Recovery code</label><input id="code" name="code" autocomplete="off" spellcheck="false"></div>
+<label for="pass" id="passLabel">Password</label><input id="pass" type="password" name="password" autocomplete="current-password" required>
+<div id="againRow" hidden><label for="again">Confirm password</label><input id="again" type="password" autocomplete="new-password"></div>
+<p role="alert" id="error"></p><button id="submit">Sign in</button></form>
+<section id="result" hidden><label for="key">One-time recovery code</label><input id="key" readonly onclick="this.select()" autocomplete="off"><button id="continue">I saved it · Sign in</button></section>
+<nav><button id="signup">Create account</button><button id="forgot">Forgot password?</button><button id="back" hidden>Back to sign in</button></nav>
+<small id="help">Use your SwingDesk password. Zerodha sign-in is separate.</small></main>
 <script>
-try{document.body.classList.toggle('light',localStorage.getItem('desk.theme')==='light')}catch{}
-const form=document.querySelector('form'),button=document.querySelector('button'),error=document.querySelector('#error')
-form.onsubmit=async e=>{
- e.preventDefault();button.disabled=true;error.textContent=''
+const el=id=>document.getElementById(id)
+let mode='login'
+function show(next){
+ mode=next
+ const login=next==='login',reset=next==='reset',done=next==='done'
+ el('heading').textContent={login:'Sign in',register:'Create account',reset:'Reset password',done:'Save your recovery code'}[mode]
+ el('intro').textContent={login:'Access your private trading dashboard.',register:'Pick a unique username and a password with at least 15 characters.',reset:'Enter your saved recovery code and a new password of at least 15 characters.',done:'Store this code in a password manager. It replaces any older code and will only be shown once.'}[mode]
+ el('codeRow').hidden=!reset;el('code').required=reset
+ el('passLabel').textContent=reset?'New password':'Password'
+ el('pass').autocomplete=login?'current-password':'new-password'
+ el('pass').minLength=login?1:15
+ el('againRow').hidden=login;el('again').required=!login
+ el('pass').value=el('again').value=el('code').value=el('error').textContent=''
+ el('submit').textContent=el('heading').textContent
+ el('back').hidden=login||done;el('signup').hidden=el('forgot').hidden=!login
+ el('help').hidden=!login;el('result').hidden=!done
+ document.querySelector('form').hidden=done
+ if(!done)el('key').value=''
+}
+el('signup').onclick=()=>show('register')
+el('forgot').onclick=()=>show('reset')
+el('back').onclick=el('continue').onclick=()=>show('login')
+document.querySelector('form').onsubmit=async e=>{
+ e.preventDefault()
+ const current=mode,pass=el('pass').value
+ if(current!=='login'&&pass!==el('again').value){el('error').textContent='Passwords do not match.';return}
+ const body=new URLSearchParams({username:el('user').value})
+ if(current==='reset'){body.set('code',el('code').value);body.set('newPassword',pass)}else body.set('password',pass)
+ document.querySelectorAll('button').forEach(b=>b.disabled=true)
  try{
- const res=await fetch('/login',{method:'POST',headers:{'X-Swingdesk':'1'},body:new URLSearchParams(new FormData(form))})
- if(res.status===204){location.replace('/');return}
- error.textContent=res.status===429?'Too many attempts. Try again in a few minutes.':'Incorrect username or password.'
- form.elements.password.value='';form.elements.password.focus()
- }catch{error.textContent='Unable to connect. Try again.'}
- button.disabled=false
+ const res=await fetch('/'+current,{method:'POST',headers:{'X-Swingdesk':'1'},body})
+ if(res.status===204){try{localStorage.setItem('desk.logout',String(Date.now()))}catch{}location.replace('/');return}
+ const data=await res.json()
+ if(data.recovery){show('done');el('key').value=data.recovery;return}
+ el('error').textContent=data.error||'Please try again.'
+ }catch{el('error').textContent='Connection unavailable. Please retry.'}
+ finally{document.querySelectorAll('button').forEach(b=>b.disabled=false)}
 }
 </script></body></html>`
-async function authenticate(req,res,id){
- const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress).split(',').at(-1).trim()
- const now=Date.now()
- let a=attempts.get(ip)
- if(!a||a.until<=now)a={count:0,until:now+300000}
- if(++a.count>10){res.writeHead(429,{'Retry-After':Math.ceil((a.until-now)/1000)});return res.end()}
- attempts.set(ip,a)
- const chunks=[]
- let size=0
- for await(const chunk of req){size+=chunk.length;if(size>8192){res.writeHead(413);return res.end()}chunks.push(chunk)}
- const body=new URLSearchParams(Buffer.concat(chunks).toString())
- if(!timingSafeEqual(expected,digest(body.get('password')||''))||body.get('username')!=='swingdesk'){res.writeHead(401);return res.end()}
- attempts.delete(ip);sessions.delete(id)
- const token=randomBytes(32).toString('base64url')
- sessions.set(token,Date.now()+life)
- res.writeHead(204,{'Set-Cookie':[cookie(authCookie,token,life/1000),...clearBroker]});res.end()
-}
+startDB()
 createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store')
   res.setHeader('X-Content-Type-Options','nosniff')
   res.setHeader('X-Frame-Options','DENY')
   res.setHeader('Referrer-Policy','no-referrer')
   try{
-    const post=req.method==='POST'&&['/login','/logout','/cloud','/kite/sync','/kite/disconnect'].includes(req.url)&&req.headers['x-swingdesk']==='1'&&req.headers['sec-fetch-site']!=='cross-site'
+    const post=req.method==='POST'&&['/login','/logout','/register','/reset','/recovery','/change','/logout-all','/cloud','/kite/sync','/kite/disconnect'].includes(req.url)&&req.headers['x-swingdesk']==='1'&&req.headers['sec-fetch-site']!=='cross-site'
     if(!post&&!['GET','HEAD'].includes(req.method)){res.writeHead(405);return res.end()}
     if(req.url==='/healthz'){res.writeHead(200,{'Content-Type':'text/plain'});return res.end('ok')}
-    const id=req.headers.cookie?.split(';').map(v=>v.trim()).find(v=>v.startsWith(authCookie+'='))?.slice(authCookie.length+1)
-    const expires=sessions.get(id)||0
-    if(post&&req.url==='/login')return await authenticate(req,res,id)
+    if(req.url==='/login'&&post&&!cloudReady)return failure(res,503,'Database configuration required.')
+    const id=req.headers.cookie?.split(';').map(v=>v.trim()).find(v=>v.startsWith(authCookie+'='))?.slice(authCookie.length+1)||''
+    if(post&&['/login','/register','/reset'].includes(req.url))return await credentials(req,res,id)
     if(post&&req.url==='/logout'){
-      sessions.delete(id)
-      res.writeHead(204,{'Set-Cookie':[cookie(authCookie,'',0),...clearBroker]})
-      return res.end()
+      if(id)await (await database()).query('DELETE FROM desk_sessions WHERE token_hash=$1',[digest(id)])
+      return send(res,204,null,clearSession)
     }
-    if(expires<=Date.now()){
+    const session=await readSession(id)
+    if(!session){
       if(!post&&['/','/login'].includes(req.url.split('?')[0])){
         res.writeHead(200,{'Content-Type':'text/html;charset=utf-8','Content-Security-Policy':"default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"})
         return res.end(loginPage)
       }
       if(!post&&req.url.startsWith('/kite/return')){res.writeHead(303,{Location:'/login'});return res.end()}
-      res.writeHead(401,{'Content-Type':'application/json'})
-      return res.end(JSON.stringify({error:'Sign in to SwingDesk'}))
+      return failure(res,401,'Sign in to SwingDesk')
     }
-    if(req.url==='/session'){
-      res.writeHead(200,{'Content-Type':'application/json'})
-      return res.end(JSON.stringify({remaining:expires-Date.now()}))
+    const uid=session.id
+    if(post&&req.headers['x-desk-user']!==uid)return failure(res,409,'Account changed. Reload this tab.')
+    if(req.url==='/session')return send(res,200,{remaining:session.expires.getTime()-Date.now(),uid})
+    if(post&&req.url==='/logout-all'){
+      await (await database()).query('UPDATE desk_users SET epoch=epoch+1 WHERE id=$1 AND epoch=$2',[uid,session.epoch])
+      return send(res,200,{ok:true},clearSession)
     }
+    if(post&&['/change','/recovery'].includes(req.url))return await credentials(req,res,id,session)
     if(req.url==='/login'){res.writeHead(303,{Location:'/'});return res.end()}
     if(post&&req.url==='/cloud'){
       let size=0,chunks=[]
       for await(const part of req){size+=part.length;if(size>5*1024*1024){res.writeHead(413);return res.end()}chunks.push(part)}
       res.setHeader('Content-Type','application/json')
-      try{return res.end(JSON.stringify(await cloud(JSON.parse(Buffer.concat(chunks).toString()))))}
+      try{return res.end(JSON.stringify(await cloud(JSON.parse(Buffer.concat(chunks).toString()),uid)))}
       catch{return res.end(JSON.stringify({error:'Backup unavailable. Check the database connection and encryption key.'}))}
     }
-    const headers={'x-swingdesk-auth':'owner',cookie:req.headers.cookie||''}
+    const headers={'x-swingdesk-auth':uid,cookie:req.headers.cookie||''}
     const request=new Request('https://swingdesk.local'+req.url,{headers,method:req.method})
-    const response=await app.fetch(request,{seal,unseal,cloudReady,sessionReady:key.length===32,KITE_API_KEY:process.env.KITE_API_KEY,KITE_API_SECRET:process.env.KITE_API_SECRET})
+    const response=await app.fetch(request,{seal:(scope,x)=>seal(uid+':'+scope,x),unseal:(scope,x)=>unseal(uid+':'+scope,x),cloudReady,sessionReady:key.length===32,KITE_API_KEY:process.env.KITE_API_KEY,KITE_API_SECRET:process.env.KITE_API_SECRET})
     res.writeHead(response.status,Object.fromEntries(response.headers))
-    res.end(req.method==='HEAD'?undefined:Buffer.from(await response.arrayBuffer()))
+    if(req.method==='HEAD')return res.end()
+    if(response.headers.get('Content-Type')?.includes('text/html')){
+      const account={uid,username:session.username,owner:uid===owner,recovery:session.recovery}
+      return res.end((await response.text()).replace('<html lang=en>',()=>'<html lang=en><script>window.deskUser='+JSON.stringify(account).replaceAll('<','\\u003c')+'</script>'))
+    }
+    res.end(Buffer.from(await response.arrayBuffer()))
   }catch{
+    if(!res.headersSent&&req.method==='POST')return failure(res,503,'Service temporarily unavailable. Try again.')
     if(!res.headersSent)res.writeHead(502)
     res.end('Data temporarily unavailable')
   }
