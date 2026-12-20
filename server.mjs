@@ -52,20 +52,94 @@ import app from './app.mjs'
 const password=process.env.SWINGDESK_PASSWORD
 if(!password || password.length<16) throw new Error('Set SWINGDESK_PASSWORD to a strong password of at least 16 characters.')
 const digest=x=>createHash('sha256').update(x).digest()
-const expected=digest('Basic '+Buffer.from('swingdesk:'+password).toString('base64'))
+const expected=digest(password)
+const sessions=new Map(),attempts=new Map(),life=12*60*60*1000
+const authCookie='__Host-swingdesk'
+const cookie=(name,value,seconds)=>name+'='+value+'; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age='+seconds
+const clearBroker=[cookie('__Host-swingkite','',0),cookie('__Host-kstart','',0)]
+setInterval(()=>{
+ const now=Date.now()
+ for(const [id,until] of sessions)if(until<=now)sessions.delete(id)
+ for(const [ip,a] of attempts)if(a.until<=now)attempts.delete(ip)
+},60000).unref()
+const loginPage=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · SwingDesk</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px system-ui,sans-serif;background:#090c11;color:#f2f4fa;min-height:100svh;display:grid;place-items:center;padding:20px;--card:#11151d;--line:#2b3343;--muted:#aab5c6;--accent:#aaa7ff;--field:#0b0f16;color-scheme:dark}
+body.light{background:#f3f5fa;color:#151a2b;--card:white;--field:white;--muted:#536178;--accent:#5346bd;--line:#d4dbe6;color-scheme:light}
+main{width:min(100%,398px);padding:clamp(22px,5vw,36px);border:1px solid var(--line);border-radius:20px;background:var(--card);box-shadow:0 18px 65px #0001}
+header{display:flex;align-items:center;gap:11px;font-size:21px;font-weight:750;letter-spacing:-.7px}svg{color:var(--accent)}
+h1{font-size:26px;letter-spacing:-.8px;margin:32px 0 6px}p,small{color:var(--muted);margin:0;line-height:1.5}label{display:block;margin:20px 0 7px;font-weight:550;font-size:14px}
+input,button{width:100%;border-radius:9px;font:inherit;padding:12px 13px;border:1px solid var(--line);color:inherit;background:var(--field)}button{background:#6859db;color:white;border:0;cursor:pointer;margin:20px 0 14px;font-weight:650}button:disabled{opacity:.65}input:focus-visible,button:focus-visible{outline:2px solid var(--accent)}#error{color:#fc6878;margin-top:12px}.light #error{color:#b3203d}#error:empty{display:none}
+</style><body><main>
+<header><svg width="33" height="33" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="currentColor" opacity=".13"/><path d="M6 22l7-9 5 5 8-10m-7 0h7v7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>SwingDesk</header>
+<h1>Sign in</h1><p>Access your private trading dashboard.</p>
+<form method="post" action="/login">
+<label for="user">Username</label><input id="user" name="username" autocomplete="username" value="swingdesk" required>
+<label for="pass">Password</label><input id="pass" type="password" name="password" autocomplete="current-password" required autofocus>
+<p role="alert" id="error"></p><button>Sign in</button></form>
+<small>Use your SwingDesk password. Zerodha sign-in is separate.</small></main>
+<script>
+try{document.body.classList.toggle('light',localStorage.getItem('desk.theme')==='light')}catch{}
+const form=document.querySelector('form'),button=document.querySelector('button'),error=document.querySelector('#error')
+form.onsubmit=async e=>{
+ e.preventDefault();button.disabled=true;error.textContent=''
+ try{
+ const res=await fetch('/login',{method:'POST',headers:{'X-Swingdesk':'1'},body:new URLSearchParams(new FormData(form))})
+ if(res.status===204){location.replace('/');return}
+ error.textContent=res.status===429?'Too many attempts. Try again in a few minutes.':'Incorrect username or password.'
+ form.elements.password.value='';form.elements.password.focus()
+ }catch{error.textContent='Unable to connect. Try again.'}
+ button.disabled=false
+}
+</script></body></html>`
+async function authenticate(req,res,id){
+ const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress).split(',').at(-1).trim()
+ const now=Date.now()
+ let a=attempts.get(ip)
+ if(!a||a.until<=now)a={count:0,until:now+300000}
+ if(++a.count>10){res.writeHead(429,{'Retry-After':Math.ceil((a.until-now)/1000)});return res.end()}
+ attempts.set(ip,a)
+ const chunks=[]
+ let size=0
+ for await(const chunk of req){size+=chunk.length;if(size>8192){res.writeHead(413);return res.end()}chunks.push(chunk)}
+ const body=new URLSearchParams(Buffer.concat(chunks).toString())
+ if(!timingSafeEqual(expected,digest(body.get('password')||''))||body.get('username')!=='swingdesk'){res.writeHead(401);return res.end()}
+ attempts.delete(ip);sessions.delete(id)
+ const token=randomBytes(32).toString('base64url')
+ sessions.set(token,Date.now()+life)
+ res.writeHead(204,{'Set-Cookie':[cookie(authCookie,token,life/1000),...clearBroker]});res.end()
+}
 createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store')
   res.setHeader('X-Content-Type-Options','nosniff')
   res.setHeader('X-Frame-Options','DENY')
   res.setHeader('Referrer-Policy','no-referrer')
   try{
-    const post=req.method==='POST'&&['/cloud','/kite/sync','/kite/disconnect'].includes(req.url)&&req.headers['x-swingdesk']==='1'&&req.headers['sec-fetch-site']!=='cross-site'
+    const post=req.method==='POST'&&['/login','/logout','/cloud','/kite/sync','/kite/disconnect'].includes(req.url)&&req.headers['x-swingdesk']==='1'&&req.headers['sec-fetch-site']!=='cross-site'
     if(!post&&!['GET','HEAD'].includes(req.method)){res.writeHead(405);return res.end()}
     if(req.url==='/healthz'){res.writeHead(200,{'Content-Type':'text/plain'});return res.end('ok')}
-    if(!timingSafeEqual(expected,digest(req.headers.authorization||''))){
-      res.writeHead(401,{'WWW-Authenticate':'Basic realm="Swingdesk", charset="UTF-8"'})
-      return res.end('Sign in to Swingdesk')
+    const id=req.headers.cookie?.split(';').map(v=>v.trim()).find(v=>v.startsWith(authCookie+'='))?.slice(authCookie.length+1)
+    const expires=sessions.get(id)||0
+    if(post&&req.url==='/login')return await authenticate(req,res,id)
+    if(post&&req.url==='/logout'){
+      sessions.delete(id)
+      res.writeHead(204,{'Set-Cookie':[cookie(authCookie,'',0),...clearBroker]})
+      return res.end()
     }
+    if(expires<=Date.now()){
+      if(!post&&['/','/login'].includes(req.url.split('?')[0])){
+        res.writeHead(200,{'Content-Type':'text/html;charset=utf-8','Content-Security-Policy':"default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"})
+        return res.end(loginPage)
+      }
+      if(!post&&req.url.startsWith('/kite/return')){res.writeHead(303,{Location:'/login'});return res.end()}
+      res.writeHead(401,{'Content-Type':'application/json'})
+      return res.end(JSON.stringify({error:'Sign in to SwingDesk'}))
+    }
+    if(req.url==='/session'){
+      res.writeHead(200,{'Content-Type':'application/json'})
+      return res.end(JSON.stringify({remaining:expires-Date.now()}))
+    }
+    if(req.url==='/login'){res.writeHead(303,{Location:'/'});return res.end()}
     if(post&&req.url==='/cloud'){
       let size=0,chunks=[]
       for await(const part of req){size+=part.length;if(size>5*1024*1024){res.writeHead(413);return res.end()}chunks.push(part)}
