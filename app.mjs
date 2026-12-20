@@ -618,6 +618,7 @@ async function symbolFilings(s){
  for(const url of [base+'&from_date='+days(360)+'&to_date='+days(0),base]){
  try{
  const payload=await(await fetchData(url)).json()
+ console.log('Report schema filings '+Object.keys(payload[0]||{}).join(',')+' '+String(payload[0]?.attchmntFile||'').slice(0,70))
  const rows=payload.map(filingRow).filter(x=>x&&x.s===s).sort((a,b)=>b.time-a.time)
  if(rows.length)return {rows:rows.slice(0,250)}
  }catch{}
@@ -638,7 +639,7 @@ async function moneyReports(){
  ['Large deals','snapshot-capital-market-largedeal',x=>{
  result.deals=[...dealRows(x.BULK_DEALS_DATA||x.bulkDeals,'Bulk'),...dealRows(x.BLOCK_DEALS_DATA||x.blockDeals,'Block')]
  }],
- ['Insiders','corporates-pit?index=equities',x=>{
+ ['Insiders','corporates-pit?index=equities&from_date='+date(Date.now()/1000-30*86400).split('-').reverse().join('-')+'&to_date='+date(Date.now()/1000).split('-').reverse().join('-'),x=>{
  result.insiders=(x.data||x).map(r=>({s:r.symbol,date:intelDay(r.acqtoDt||r.acqfromDt||r.date),published:intelDay(r.date||r.broadcastDate),name:cleanIntel(r.acqName||r.name),role:r.personCategory||r.acqCategory,side:r.tdpTransactionType||r.transactionType,qty:intelNum(r.secAcq),value:intelNum(r.secVal),url:safeFiling(r.attchmnt||r.attachment)})).filter(r=>r.s&&validTicker(r.s)).slice(0,600)
  }],
  ...['upcoming','current','past'].map(k=>['IPO '+k,'ipo-'+k+'-issue',x=>{
@@ -650,8 +651,8 @@ async function moneyReports(){
  ],3,async ([label,path,apply])=>{
  try{const data=await(await fetchData(base+path)).json();apply(data)
  if(globalThis.process?.env?.RENDER==='true'&&['Large deals','Insiders','IPO upcoming'].includes(label)){
- const first=Object.values(data).find(Array.isArray)?.[0]||data[0]
- console.log('Report schema '+label+' '+Object.keys(data).slice(0,6).join(',')+' '+Object.keys(first||{}).slice(0,38).join(','))
+ const first=data.data?.[0]||Object.values(data).find(Array.isArray)?.[0]||data[0]
+ console.log('Report schema '+label+' '+Object.keys(data).slice(0,6).join(',')+' '+Object.keys(first||{}).slice(0,60).join(','))
  }
  }catch{result.missing.push(label)}
  })
