@@ -157,8 +157,18 @@ main{width:min(100%,398px);padding:clamp(22px,5vw,36px);border:1px solid var(--l
 header{display:flex;align-items:center;gap:11px;font-size:21px;font-weight:750;letter-spacing:-.7px}svg{color:var(--accent)}
 h1{font-size:26px;letter-spacing:-.8px;margin:32px 0 6px}p,small{color:var(--muted);margin:0;line-height:1.5}label{display:block;margin:20px 0 7px;font-weight:550;font-size:14px}
 input,button{width:100%;border-radius:9px;font:inherit;padding:12px 13px;border:1px solid var(--line);color:inherit;background:var(--field)}button{background:#6859db;color:white;border:0;cursor:pointer;margin:20px 0 14px;font-weight:650}button:disabled{opacity:.65}input:focus-visible,button:focus-visible{outline:2px solid var(--accent)}#error{color:#fc6878;margin-top:12px}.light #error{color:#b3203d}#error:empty{display:none}
-nav{display:flex;justify-content:space-between;gap:10px}nav button{color:var(--accent);background:none;padding:2px 0;width:auto;margin:0 0 15px;font-size:14px}#key{font:13px monospace}button:focus-visible{outline-offset:3px}</style><body><main>
-<header><svg width="33" height="33" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="currentColor" opacity=".13"/><path d="M6 22l7-9 5 5 8-10m-7 0h7v7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>SwingDesk</header>
+nav{display:flex;justify-content:space-between;gap:10px}nav button{color:var(--accent);background:none;padding:2px 0;width:auto;margin:0 0 15px;font-size:14px}#key{font:13px monospace}button:focus-visible{outline-offset:3px}
+body{background:#09151a;color:#edf5f4;--card:#122127;--line:#2b4048;--muted:#a4b8bf;--field:#0c181e;--accent:#c5f66b;isolation:isolate}
+body:before,body:after{content:'';position:fixed;pointer-events:none;width:87vw;height:70vh;z-index:-1;transform:rotate(-36deg);background:repeating-radial-gradient(ellipse at center,transparent 0 12px,#80d8ac 13px,transparent 14px);mask-image:radial-gradient(ellipse at center,black 20%,transparent 70%);opacity:.23}
+body:before{right:47%;top:35%}body:after{left:47%;bottom:35%}
+main{width:min(100%,416px);border-radius:23px;box-shadow:0 25px 70px #03080c52}
+body.light{--accent:#166246;background:#eef5f2;color:#122127;--line:#d7e5e1}
+form button,#continue{color:#102319;background:#c5f66b;font-weight:700}
+form button:hover,#continue:hover{background:#d6ff91}
+input:focus-visible{outline-offset:1px}
+header{font-size:22px}nav{margin:7px 0 10px;flex-wrap:wrap}
+</style><body><main>
+<header><svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true"><rect width="34" height="34" rx="10" fill="#c5f66b"/><path d="M8 19l6-10h12l-3 5h-6l-3 5H8Zm18-4-6 10H8l3-5h6l3-5h6Z" fill="#13201c"/></svg>SwingDesk</header>
 <h1 id="heading">Sign in</h1><p id="intro">Access your private trading dashboard.</p>
 <form method="post" action="/login">
 <label for="user">Username</label><input id="user" name="username" autocomplete="username" maxlength="32" required autofocus>
