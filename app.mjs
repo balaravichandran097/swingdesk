@@ -140,6 +140,7 @@ async function kite(request,url,env){
  let session
  try{session=env.unseal('kite',cookie(name))}catch{}
  if(!ready||!(session?.expires>Date.now())||session?.key!==env.KITE_API_KEY)session=null
+ if(action==='prices')return priceBatch(url,session)
  if(action==='status')return json({ready,keySuffix:ready?env.KITE_API_KEY.slice(-4):undefined,cloud:!!env.cloudReady,account:session?.account,expires:session?.expires})
  if(action==='disconnect'&&request.method==='POST'){
  if(session)try{await fetch('https://api.kite.trade/session/token?'+new URLSearchParams({api_key:session.key,access_token:session.access}),{method:'DELETE',headers:{'X-Kite-Version':'3'},redirect:'error',signal:AbortSignal.timeout(6000)})}catch{}
@@ -685,7 +686,7 @@ async function cachedSnapshots(key,read,ttl=12000){
 }
 async function indexPrices(index){
  return cachedSnapshots(index,async()=>{
- const obj=await(await fetchData('https://www.nseindia.com/api/equity-stockIndices?index='+encodeURIComponent(index))).json()
+ const obj=await(await fetchData('https://www.nseindia.in/api/equity-stockIndices?index='+encodeURIComponent(index))).json()
  const map=new Map()
  for(const x of obj.data||[]){
  const q=packet('NSE',x.lastUpdateTime||obj.timestamp,x.lastPrice,x.previousClose,[x.open,x.dayHigh,x.dayLow],x.totalTradedVolume)
@@ -696,7 +697,7 @@ async function indexPrices(index){
 }
 async function publicPrice(s){
  return cachedSnapshots('symbol:'+s,async()=>{
- const x=await(await fetchData('https://www.nseindia.com/api/quote-equity?symbol='+encodeURIComponent(s))).json()
+ const x=await(await fetchData('https://www.nseindia.in/api/quote-equity?symbol='+encodeURIComponent(s))).json()
  const p=x.priceInfo
  return packet('NSE',x.metadata.lastUpdateTime,p.lastPrice,p.previousClose,[p.open,p.intraDayHighLow?.max,p.intraDayHighLow?.min],x.securityWiseDP?.quantityTraded)
  })
@@ -710,7 +711,58 @@ async function delayedPrice(s){
 }
 async function snapshotHealth(){
  const groups=await Promise.all(['NIFTY 500','NIFTY 50','NIFTY TOTAL MARKET'].map(indexPrices))
- const samples=await Promise.all([publicPrice('HDFCBANK'),delayedPrice('HDFCBANK')])
- console.log('Quote coverage '+JSON.stringify([groups.map(g=>[g?.size,g?.values().next().value?.date]),samples.map(q=>q?.date)]))
+ const samples=await Promise.all([publicPrice('HDFCBANK'),delayedPrice('HDFCBANK'),minutePrice('HDFCBANK')])
+ console.log('Quote coverage '+JSON.stringify([groups.map(g=>[g?.size,g?.values().next().value?.date]),samples.map(q=>[q?.date,q?.bar?.length])]))
 }
 if(globalThis.process?.env?.RENDER==='true')snapshotHealth().catch(()=>{})
+let nextKiteQuote=0
+async function brokerPrices(session,symbols,quotes){
+ if(!session)return 'offline'
+ if(Date.now()<nextKiteQuote)return 'throttled'
+ nextKiteQuote=Date.now()+1100
+ const params=new URLSearchParams()
+ for(const s of symbols)params.append('i','NSE:'+s)
+ try{
+ const r=await fetch('https://api.kite.trade/quote?'+params,{headers:{'X-Kite-Version':'3',Authorization:'token '+session.key+':'+session.access},redirect:'error',signal:AbortSignal.timeout(4500)})
+ const x=await r.json()
+ if(!r.ok||!x.data)return x.error_type==='TokenException'?'expired':x.error_type==='PermissionException'?'permission':'failed'
+ for(const s of symbols){
+ const v=x.data['NSE:'+s]
+ if(!v)continue
+ const q=packet('Kite',v.timestamp,v.last_price,v.ohlc?.close,[v.ohlc?.open,v.ohlc?.high,v.ohlc?.low],v.volume,v.last_trade_time)
+ if(q)quotes[s]=q
+ }
+ return 'connected'
+ }catch{return 'failed'}
+}
+async function priceBatch(url,session){
+ const symbols=[...new Set((url.searchParams.get('q')||'').split(',').filter(s=>validTicker(s)))].slice(0,150)
+ if(!symbols.length)return json({quotes:{}})
+ const quotes=Object.create(null)
+ const broker=await brokerPrices(session?.account===url.searchParams.get('account')?session:null,symbols,quotes)
+ const add=(s,q)=>{if(q&&(!quotes[s]||q.ts>quotes[s].ts))quotes[s]=q}
+ const stale=s=>!quotes[s]||Date.now()-quotes[s].ts>90000
+ if(symbols.some(stale)){
+ const maps=await Promise.all(['NIFTY 500','NIFTY 50','NIFTY TOTAL MARKET'].map(indexPrices))
+ for(const s of symbols)for(const map of maps)add(s,map?.get(s))
+ const missing=symbols.filter(stale)
+ await Promise.race([pool(missing.slice(0,15),4,async s=>{
+ const data=await Promise.all([publicPrice(s),delayedPrice(s),minutePrice(s)])
+ for(const q of data)add(s,q)
+ }),new Promise(r=>{const timer=setTimeout(r,5200);timer.unref?.()})])
+ }
+ return json({quotes,broker,checked:Date.now()})
+}
+async function minutePrice(s){
+ return cachedSnapshots('minute:'+s,async()=>{
+ const id=(await master()).find(x=>x[0]===s)?.[2]
+ if(!id)return
+ const url='https://api.upstox.com/v3/historical-candle/intraday/NSE_EQ%7C'+encodeURIComponent(id)+'/minutes/1'
+ const rows=(await(await fetchData(url)).json()).data.candles.filter(x=>date(Date.parse(x[0])/1000)===date(Date.now()/1000)&&x[4]>0).sort((a,b)=>Date.parse(a[0])-Date.parse(b[0]))
+ const last=rows.at(-1)
+ if(!last)return
+ const q=packet('Upstox 1m',last[0],last[4],null,[rows[0][1],Math.max(...rows.map(x=>+x[2])),Math.min(...rows.map(x=>+x[3]))],rows.reduce((v,x)=>v+Number(x[5]),0))
+ if(q)q.minute=[new Date(q.ts+19800000).toISOString().slice(0,16).replace('T',' '),...last.slice(1,6).map(Number),null]
+ return q
+ },15000)
+}
