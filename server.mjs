@@ -221,19 +221,145 @@ document.querySelector('form').onsubmit=async e=>{
 }
 </script></body></html>`
 startDB()
+import {networkInterfaces} from 'node:os'
+import {isIP} from 'node:net'
+// Personal connections are scoped to the authenticated session and portfolio.
+// Only encrypted short-lived credentials live in process memory.
+const brokerSessions=new Map()
+setInterval(()=>{for(const [k,v] of brokerSessions)if(v.until<=Date.now())brokerSessions.delete(k)},60000).unref()
+function forgetConnections(id){
+ const prefix=digest(id)+':'
+ for(const k of brokerSessions.keys())if(k.startsWith(prefix))brokerSessions.delete(k)
+}
+const portfolioId=s=>typeof s==='string'&&/^(desk3|portfolio\.[a-f0-9-]{36})$/.test(s)
+const brokerTypes=['angel','groww','zerodha']
+async function brokerGet(url,headers){
+ const response=await fetch(url,{headers:{Accept:'application/json',...headers},redirect:'error',signal:AbortSignal.timeout(10000)})
+ if(!response.ok)throw Error('broker')
+ return response.json()
+}
+async function holdingRows({kind,apiKey,access}){
+ const bearer={Authorization:'Bearer '+access}
+ let list,stock,quotes={}
+ if(kind==='groww'){
+ const headers={...bearer,'X-API-VERSION':'1.0'}
+ const out=await brokerGet('https://api.groww.in/v1/holdings/user',headers)
+ if(out.status!=='SUCCESS'||!Array.isArray(out.payload?.holdings))throw Error('broker')
+ list=out.payload.holdings
+ const symbols=[...new Set(list.map(r=>r.trading_symbol).filter(s=>typeof s==='string'&&/^[A-Z0-9&-]{1,24}$/.test(s)))]
+ for(let i=0;i<symbols.length;i+=50){
+ const q=new URLSearchParams({segment:'CASH',exchange_symbols:symbols.slice(i,i+50).map(s=>'NSE_'+s).join(',')})
+ const batch=await brokerGet('https://api.groww.in/v1/live-data/ltp?'+q,headers)
+ if(batch.status!=='SUCCESS'||!batch.payload)throw Error('quotes')
+ Object.assign(quotes,batch.payload)
+ }
+ stock=r=>[r.trading_symbol,+r.quantity,+r.average_price,+quotes['NSE_'+r.trading_symbol],0]
+ }else if(kind==='angel'){
+ let nic
+ try{nic=Object.values(networkInterfaces()).flat().find(n=>n.family==='IPv4'&&!n.internal)}catch{}
+ const headers={...bearer,'X-PrivateKey':apiKey,'X-UserType':'USER','X-SourceID':'WEB','Content-Type':'application/json'}
+ if(nic){headers['X-ClientLocalIP']=nic.address;headers['X-MACAddress']=nic.mac}
+ if(isIP(process.env.ANGEL_EGRESS_IP||''))headers['X-ClientPublicIP']=process.env.ANGEL_EGRESS_IP
+ const out=await brokerGet('https://apiconnect.angelone.in/rest/secure/angelbroking/portfolio/v1/getHolding',headers)
+ if(out.status!==true&&out.status!=='true')throw Error('broker')
+ list=out.data
+ stock=r=>[String(r.tradingsymbol||'').replace(/-EQ$/,''),+r.quantity,+r.averageprice,+r.ltp,+r.close||0]
+ }else if(kind==='zerodha'){
+ const out=await brokerGet('https://api.kite.trade/portfolio/holdings',{'X-Kite-Version':'3',Authorization:'token '+apiKey+':'+access})
+ list=out.data
+ stock=r=>[r.tradingsymbol,+r.quantity,+r.average_price,+r.last_price,+r.close_price||0]
+ }
+ if(!Array.isArray(list))throw Error('broker')
+ const rows=[],seen=new Set()
+ for(const r of list){
+ if(kind!=='groww'&&r.exchange!=='NSE')continue
+ const row=stock(r),[s,q,a,v]=row
+ if(typeof s!=='string'||!/^[A-Z0-9&-]{1,24}$/.test(s)||!Number.isSafeInteger(q)||q<=0||!(a>0&&v>0)||!row.slice(1).every(Number.isFinite))continue
+ if(seen.has(s))throw Error('duplicate')
+ seen.add(s);rows.push(row)
+ }
+ return {rows,ignored:list.length-rows.length}
+}
+async function personalBroker(req,res,id,uid){
+ const prefix=digest(id)+':'+uid+':',scope=prefix+'angel-login'
+ const back=ok=>{res.writeHead(303,{Location:ok?'/#angel-review':'/#angel-error'});res.end()}
+ if(req.url.split('?')[0]==='/angel/return'){
+ const params=new URL(req.url,'https://localhost').searchParams,nonce=brokerSessions.get(scope)
+ if(!nonce||nonce.until<=Date.now()||nonce.state!==params.get('state'))return back(false)
+ brokerSessions.delete(scope)
+ const access=params.get('auth_token')
+ if(!access||!/^[\w.-]{10,8192}$/.test(access))return back(false)
+ const k=prefix+nonce.account+':angel'
+ brokerSessions.set(k+':preview',{sealed:seal(k,{kind:'angel',apiKey:nonce.apiKey,access}),until:Date.now()+600000})
+ return back(true)
+ }
+ let raw='',body
+ try{
+ for await(const part of req){raw+=part;if(raw.length>12000)throw Error()}
+ body=JSON.parse(raw)
+ }catch{return failure(res,400,'Invalid request')}
+ const {op,account,kind}=body||{}
+ if(!portfolioId(account)||!brokerTypes.includes(kind))return failure(res,400,'Invalid portfolio or broker')
+ const k=prefix+account+':'+kind
+ const valid=entry=>entry&&entry.until>Date.now()
+ const session=brokerSessions.get(k)
+ if(op==='status')return send(res,200,{connected:!!valid(session),until:session?.until,hosted:!!process.env.ANGEL_API_KEY})
+ if(op==='disconnect'){
+ brokerSessions.delete(k);brokerSessions.delete(k+':preview')
+ if(kind==='angel')brokerSessions.delete(scope)
+ return send(res,200,{ok:true})
+ }
+ if(op==='angel-login'&&kind==='angel'){
+ const apiKey=process.env.ANGEL_API_KEY||body.apiKey
+ if(typeof apiKey!=='string'||!/^[-\w]{3,128}$/.test(apiKey))return send(res,200,{error:'Enter the registered SmartAPI app key.'})
+ const state=token()
+ brokerSessions.set(scope,{state,account,apiKey,until:Date.now()+600000})
+ const origin=process.env.RENDER_EXTERNAL_URL||'https://swingdesk-nr4g.onrender.com'
+ return send(res,200,{url:'https://smartapi.angelone.in/publisher-login?'+new URLSearchParams({api_key:apiKey,redirect_url:origin+'/angel/return',state})})
+ }
+ if(op==='confirm'){
+ const preview=brokerSessions.get(k+':preview')
+ if(!valid(preview)||!body.review||preview.review!==body.review)return send(res,200,{error:'Preview expired. Reconnect and review again.'})
+ brokerSessions.delete(k+':preview')
+ const now=Date.now(),cutoff=Date.parse(new Date(now+19800000).toISOString().slice(0,10)+'T06:00:00+05:30')
+ const until=Math.min(now+life,cutoff>now?cutoff:cutoff+86400000)
+ brokerSessions.set(k,{sealed:preview.sealed,until,user:randomUUID()})
+ return send(res,200,{user:brokerSessions.get(k).user,until})
+ }
+ try{
+ let credentials
+ if(op==='preview'){
+ const {apiKey,access}=body
+ if(typeof access!=='string'||!/^[-A-Za-z0-9._~+/=]{8,8192}$/.test(access)||kind!=='groww'&&(typeof apiKey!=='string'||!/^[-\w]{3,128}$/.test(apiKey)))return send(res,200,{error:'Check the API key and access token format.'})
+ credentials={kind,apiKey:kind==='groww'?'':apiKey,access}
+ }else if(op==='sync'||op==='returned'&&kind==='angel'){
+ const entry=op==='sync'?session:brokerSessions.get(k+':preview')
+ if(!valid(entry))return send(res,200,{expired:true})
+ credentials=unseal(k,entry.sealed)
+ }else return failure(res,400,'Invalid operation')
+ const result=await holdingRows(credentials)
+ if(!result.rows.length)return send(res,200,{error:'No eligible NSE holdings with quantity, cost and price. Check broker access or import a file.'})
+ if(op==='sync')return send(res,200,{...result,user:session.user,account})
+ const review=token()
+ brokerSessions.set(k+':preview',{sealed:seal(k,credentials),until:Date.now()+300000,review})
+ return send(res,200,{...result,account,review})
+ }catch{return send(res,200,{error:'Broker data unavailable. Check token expiry, API permissions and quote access. Holdings unchanged.'})}
+}
+
 createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store')
   res.setHeader('X-Content-Type-Options','nosniff')
   res.setHeader('X-Frame-Options','DENY')
   res.setHeader('Referrer-Policy','no-referrer')
   try{
-    const post=req.method==='POST'&&['/login','/logout','/register','/reset','/recovery','/change','/logout-all','/cloud','/kite/sync','/kite/disconnect'].includes(req.url)&&req.headers['x-swingdesk']==='1'&&req.headers['sec-fetch-site']!=='cross-site'
+    const post=req.method==='POST'&&['/login','/logout','/register','/reset','/recovery','/change','/logout-all','/cloud','/broker','/kite/sync','/kite/disconnect'].includes(req.url)&&req.headers['x-swingdesk']==='1'&&req.headers['sec-fetch-site']!=='cross-site'
     if(!post&&!['GET','HEAD'].includes(req.method)){res.writeHead(405);return res.end()}
     if(req.url==='/healthz'){res.writeHead(200,{'Content-Type':'text/plain'});return res.end('ok')}
     if(req.url==='/login'&&post&&!cloudReady)return failure(res,503,'Database configuration required.')
     const id=req.headers.cookie?.split(';').map(v=>v.trim()).find(v=>v.startsWith(authCookie+'='))?.slice(authCookie.length+1)||''
     if(post&&['/login','/register','/reset'].includes(req.url))return await credentials(req,res,id)
     if(post&&req.url==='/logout'){
+      forgetConnections(id)
       if(id)await (await database()).query('DELETE FROM desk_sessions WHERE token_hash=$1',[digest(id)])
       return send(res,204,null,clearSession)
     }
@@ -243,13 +369,15 @@ createServer(async(req,res)=>{
         res.writeHead(200,{'Content-Type':'text/html;charset=utf-8','Content-Security-Policy':"default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"})
         return res.end(loginPage)
       }
-      if(!post&&req.url.startsWith('/kite/return')){res.writeHead(303,{Location:'/login'});return res.end()}
+      if(!post&&(req.url.startsWith('/kite/return')||req.url.startsWith('/angel/return'))){res.writeHead(303,{Location:'/login'});return res.end()}
       return failure(res,401,'Sign in to SwingDesk')
     }
     const uid=session.id
     if(post&&req.headers['x-desk-user']!==uid)return failure(res,409,'Account changed. Reload this tab.')
     if(req.url==='/session')return send(res,200,{remaining:session.expires.getTime()-Date.now(),uid})
+    if((post&&req.url==='/broker')||(!post&&req.method==='GET'&&req.url.split('?')[0]==='/angel/return'))return await personalBroker(req,res,id,uid)
     if(post&&req.url==='/logout-all'){
+      forgetConnections(id)
       await (await database()).query('UPDATE desk_users SET epoch=epoch+1 WHERE id=$1 AND epoch=$2',[uid,session.epoch])
       return send(res,200,{ok:true},clearSession)
     }
