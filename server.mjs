@@ -78,12 +78,13 @@ async function initialize(){
  CREATE TABLE IF NOT EXISTS desk_users(id uuid PRIMARY KEY, username text UNIQUE NOT NULL, password_hash text NOT NULL,recovery_hash text, epoch integer NOT NULL DEFAULT 0, created timestamptz DEFAULT now());
  CREATE TABLE IF NOT EXISTS desk_sessions(token_hash text PRIMARY KEY, user_id uuid NOT NULL REFERENCES desk_users(id), epoch integer NOT NULL,expires timestamptz NOT NULL);
  CREATE INDEX IF NOT EXISTS desk_sessions_user ON desk_sessions(user_id)`)
- const check=await pool.query('SELECT id FROM desk_users WHERE username=$1',['swingdesk'])
+ const check=await pool.query('SELECT id FROM desk_users WHERE id=$1',[owner])
  if(!check.rowCount){
  const p=process.env.SWINGDESK_PASSWORD
  if(!p||p.length<16)throw Error('Owner initialization required')
- await pool.query('INSERT INTO desk_users(id,username,password_hash) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',[owner,'swingdesk',await secretHash(p)])
- }else if(check.rows[0].id!==owner)throw Error('Owner mismatch')
+ await pool.query('INSERT INTO desk_users(id,username,password_hash) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',[owner,'bala',await secretHash(p)])
+ if(!(await pool.query('SELECT id FROM desk_users WHERE id=$1',[owner])).rowCount)throw Error('Owner initialization failed')
+ }
  console.log('Neon authentication ready')
 }
 setInterval(()=>{
@@ -113,7 +114,7 @@ async function credentials(req,res,id,session){
  const pg=await database()
  const recovery=token()
  if(req.url==='/register'){
- if(!/^[a-z0-9][a-z0-9_.-]{2,31}$/.test(username)||username==='swingdesk')return failure(res,400,'Choose another username of 3–32 letters, numbers, dots, dashes or underscores.')
+ if(!/^[a-z0-9][a-z0-9_.-]{2,31}$/.test(username)||['swingdesk','bala'].includes(username))return failure(res,400,'Choose another username of 3–32 letters, numbers, dots, dashes or underscores.')
  if(!validPass(password))return failure(res,400,'Use 15–256 characters.')
  const result=await pg.query('INSERT INTO desk_users(id,username,password_hash,recovery_hash) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING',[randomUUID(),username,await secretHash(password),digest(recovery)])
  return result.rowCount?send(res,201,{recovery}):failure(res,409,'Username unavailable.')
