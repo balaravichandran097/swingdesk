@@ -655,3 +655,62 @@ async function moneyReports(){
  return result
  })
 }
+
+// Time-stamped snapshots only. Never assign the HTTP response time to a trade.
+function marketStamp(raw){
+ if(!raw)return 0
+ if(typeof raw==='number')return raw<1e12?raw*1000:raw
+ const s=String(raw).trim()
+ if(!/\d\d:\d\d/.test(s))return 0
+ if(/Z$|[+-]\d\d:?\d\d$/.test(s))return Date.parse(s)||0
+ return Date.parse(/^\d{4}-/.test(s)?s.replace(' ','T')+'+05:30':s+' GMT+0530')||0
+}
+function packet(source,time,price,prev,ohlc,volume,trade){
+ const ts=marketStamp(time)
+ if(!ts||ts>Date.now()+90000||!(+price>0)||!Number.isFinite(+price))return
+ const quote={source,ts,price:+price,prev:+prev>0?+prev:null,date:new Date(ts).toISOString()}
+ if(trade)quote.trade=marketStamp(trade)
+ const [o,h,l]=(ohlc||[]).map(Number)
+ if(o>0&&l>0&&h>=Math.max(o,+price)&&l<=Math.min(o,+price)&&+volume>=0)quote.bar=[date(ts/1000),o,h,l,+price,+volume,null]
+ return quote
+}
+const publicSnapshots=new Map()
+async function cachedSnapshots(key,read,ttl=12000){
+ const old=publicSnapshots.get(key)
+ if(old?.until>Date.now())return old.task
+ if(publicSnapshots.size>1200)publicSnapshots.delete(publicSnapshots.keys().next().value)
+ const task=read().catch(()=>null)
+ publicSnapshots.set(key,{task,until:Date.now()+ttl})
+ return task
+}
+async function indexPrices(index){
+ return cachedSnapshots(index,async()=>{
+ const obj=await(await fetchData('https://www.nseindia.com/api/equity-stockIndices?index='+encodeURIComponent(index))).json()
+ const map=new Map()
+ for(const x of obj.data||[]){
+ const q=packet('NSE',x.lastUpdateTime||obj.timestamp,x.lastPrice,x.previousClose,[x.open,x.dayHigh,x.dayLow],x.totalTradedVolume)
+ if(validTicker(x.symbol)&&q)map.set(x.symbol,q)
+ }
+ return map
+ })
+}
+async function publicPrice(s){
+ return cachedSnapshots('symbol:'+s,async()=>{
+ const x=await(await fetchData('https://www.nseindia.com/api/quote-equity?symbol='+encodeURIComponent(s))).json()
+ const p=x.priceInfo
+ return packet('NSE',x.metadata.lastUpdateTime,p.lastPrice,p.previousClose,[p.open,p.intraDayHighLow?.max,p.intraDayHighLow?.min],x.securityWiseDP?.quantityTraded)
+ })
+}
+async function delayedPrice(s){
+ return cachedSnapshots('yf:'+s,async()=>{
+ const r=await(await fetchData('https://query1.finance.yahoo.com/v8/finance/chart/'+encodeURIComponent(s)+'.NS?interval=1m&range=1d')).json()
+ const m=r.chart.result[0].meta
+ if(m.currency==='INR')return packet('Yahoo Finance',m.regularMarketTime,m.regularMarketPrice,m.chartPreviousClose||m.previousClose)
+ },30000)
+}
+async function snapshotHealth(){
+ const groups=await Promise.all(['NIFTY 500','NIFTY 50','NIFTY TOTAL MARKET'].map(indexPrices))
+ const samples=await Promise.all([publicPrice('HDFCBANK'),delayedPrice('HDFCBANK')])
+ console.log('Quote coverage '+JSON.stringify([groups.map(g=>[g?.size,g?.values().next().value?.date]),samples.map(q=>q?.date)]))
+}
+if(globalThis.process?.env?.RENDER==='true')snapshotHealth().catch(()=>{})
