@@ -847,11 +847,11 @@ async function exchangeCue(id){
  const rows=data.data??data
  const ix=rows.giftNifty||rows
  const x=gift?(Array.isArray(ix)?ix[0]:ix):rows.find(r=>r.index===({nifty:'NIFTY 50',bank:'NIFTY BANK',vix:'INDIA VIX'})[id])
- if(gift&&cueDebug)console.log('GIFT fields',Object.keys(x||{}).join(',').slice(0,300))
- const price=cueNumber(x.last??x.lastPrice??x.ltp??x.LTP??x.lastTradedPrice??x.lastPriceValue)
- const ts=marketStamp(x.timestamp||x.lastUpdateTime||x.timeStamp||x.lastTradeTime||x.lastUpdatedTime||data.timestamp)
+ const price=cueNumber(x.last??x.lastprice??x.lastPrice??x.ltp??x.LTP??x.lastTradedPrice??x.lastPriceValue)
+ const ts=marketStamp(x.timestamp||x.timestmp||x.lastUpdateTime||x.timeStamp||x.lastTradeTime||x.lastUpdatedTime||data.timestamp)
  if(!(price>0&&ts>0&&ts<=Date.now()+90000))return
- const prev=cueNumber(x.previousClose??x.prevClose??x.prevCls)||null
+ const change=cueNumber(x.daychange)
+ const prev=cueNumber(x.previousClose??x.prevClose??x.prevCls)||(gift&&x.daychange!=null&&String(x.daychange).trim()&&price-change>0?price-change:null)
  return {price,prev,ts,open:cueNumber(x.open),day:date(ts/1000),source:gift?'NSE IX':'NSE'}
 }
 function cueGaps(bars){
@@ -874,7 +874,7 @@ async function loadCues(){
  if(!quote.prev)quote.prev=results.find(x=>x.day===quote.day&&x.prev>0)?.prev
  if(id==='gift'){
  const up=results.find(v=>v.bars?.length)
- quote.gaps=cueGaps(up?.bars||[])
+ quote.gaps=up?.bars.length>1?cueGaps(up.bars):old?.gaps||[]
  quote.preOpen=results.find(v=>v.preOpen)?.preOpen||((old?.day===quote.day)?old.preOpen:undefined)
  }
  if(id==='nifty'){
