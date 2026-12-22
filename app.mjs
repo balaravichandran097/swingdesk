@@ -25,6 +25,7 @@ let data=j.data.candles.map(x=>[x[0].slice(0,10),...x.slice(1,6),null]).reverse(
 return {data,price:data.at(-1)[4],date:data.at(-1)[0],prev:data.at(-2)?.[4],source:'Upstox daily'}}
 export default {async fetch(request,env){
 let url=new URL(request.url),s=(url.searchParams.get('q')||'').trim().toUpperCase()
+if(url.pathname==='/ipos')return json(await offerFeed())
 if(url.pathname==='/market-cues')return json(await marketCues())
 if(url.pathname==='/company')return json(validTicker(s)?await companyReport(s):{})
 if(url.pathname==='/money')return json(await moneyReports())
@@ -915,3 +916,89 @@ if(cueDebug)setTimeout(async()=>{
  },7000)
  }
 },1800)
+
+function issueDate(value){
+ const s=cleanIntel(value)
+ if(!s)return ''
+ const match=s.match(/^(\d{1,2})[- /](\d{1,2}|[A-Za-z]{3,9})[- /](20\d{2})\b/)
+ const stamp=match?Date.parse(match[3]+'-'+match[2]+'-'+match[1]+' GMT'):Date.parse(s.match(/^20\d\d-\d\d-\d\d/)?.[0]||'')
+ return Number.isFinite(stamp)?new Date(stamp).toISOString().slice(0,10):''
+}
+function issueKey(name){
+ return cleanIntel(name).toLowerCase().replace(/\b(ipo|limited|ltd|sme)\b/g,'').replace(/&/g,'and').replace(/[^a-z0-9]/g,'')
+}
+function issuePrices(value){
+ const nums=cleanIntel(value).replaceAll(',','').match(/\d+(?:\.\d+)?/g)?.map(Number).filter(n=>n>0)||[]
+ if(!nums.length||nums.length>2)return {}
+ return {low:Math.min(...nums),high:Math.max(...nums)}
+}
+function nseOffers(data,stage){
+ const rows=Array.isArray(data)?data:data?.data
+ if(!Array.isArray(rows))throw Error()
+ return rows.map(x=>{
+ const name=cleanIntel(x.companyName||x.company||x.issuerName||x.symbol)
+ const open=issueDate(x.issueStartDate),close=issueDate(x.issueEndDate),listing=issueDate(x.listingDate)
+ const board=String(x.series||x.marketType||x.issueType||'')
+ const lot=intelNum(x.marketLot||x.lotSize||x.bidLot)
+ return {name,open,close,listing,lot:lot>0?lot:null,board:/SME|^SM$|EMERGE/i.test(board)?'SME':/mainboard|^EQ$/i.test(board)?'Mainboard':'',...issuePrices(x.priceBand||x.issuePrice||x.priceRange||x.price),source:'NSE',stage}
+ }).filter(x=>x.name&&(x.open||x.close||x.listing))
+}
+function growwOffers(html){
+ const result=[]
+ for(const block of html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)){
+ const rows=[...block[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(m=>[...m[1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map(c=>cleanIntel(c[1])))
+ const head=rows.shift()||[],find=re=>head.findIndex(v=>re.test(v)),oi=find(/open(ing)? date/i),ci=find(/clos(e|ing) date/i),pi=find(/issue price|price band/i),li=find(/listing date/i)
+ if(oi<0)continue
+ for(const row of rows){
+ const name=row[0],board=row[find(/type|board/i)]
+ if(!name||!['Mainboard','SME'].includes(board))continue
+ const open=issueDate(row[oi]),close=issueDate(row[ci]),listing=issueDate(row[li])
+ if(!open&&!/announced|TBA|TBD/i.test(row[oi]||''))continue
+ result.push({name,board,open,close,listing,...issuePrices(row[pi]),source:'Groww',stage:ci<0?'upcoming':li<0?'current':'past'})
+ }
+ }
+ return result
+}
+function combineOffers(rows,today){
+ const groups=new Map()
+ for(const x of rows){
+ const k=issueKey(x.name)
+ if(!k||x.listing&&x.listing<today||x.close&&x.close<today&&!x.listing||x.stage==='past'&&!x.listing)continue
+ const old=groups.get(k)
+ if(!old){groups.set(k,{...x});continue}
+ if(old.open&&x.open&&old.open!==x.open)continue
+ for(const prop of ['board','lot','open','close','listing'])if(!old[prop]&&x[prop])old[prop]=x[prop]
+ if(!old.high&&x.high){old.high=x.high;old.low=x.low}
+ if(!old.source.includes(x.source))old.source+=' + '+x.source
+ }
+ const out=[...groups.values()]
+ for(const row of out){
+ row.key=issueKey(row.name)
+ row.status=!row.open?'Dates pending':row.open>today?'Upcoming':row.close&&row.close<today?'Awaiting listing':row.close===today?'Closes today':'Open'
+ }
+ return out.sort((a,b)=>Number(!a.open)-Number(!b.open)||(a.open||'').localeCompare(b.open||'')||a.name.localeCompare(b.name))
+}
+let ipoPrevious
+function offerFeed(){
+ return intelCached('ipo:'+date(Date.now()/1000),async()=>{
+ const today=date(Date.now()/1000),sources=['upcoming','current','past']
+ const data=await Promise.allSettled([...sources.map(async stage=>{
+ for(const host of ['www.nseindia.in','www.nseindia.com'])try{
+ const response=await(await fetchData('https://'+host+'/api/ipo-'+stage+'-issue')).json()
+ const items=nseOffers(response,stage)
+ if(items.length)return items
+ }catch{}
+ return []
+ }),...['','/upcoming'].map(async suffix=>growwOffers(await(await fetchData('https://groww.in/ipo'+suffix)).text()))])
+ const rows=combineOffers(data.flatMap(r=>r.value||[]),today)
+ const checked=Date.now()
+ if(!rows.length&&ipoPrevious&&checked-ipoPrevious.checked<86400000)return {...ipoPrevious,cached:true}
+ const result={rows,checked}
+ if(rows.length)ipoPrevious=result
+ return result
+ },300000)
+}
+if(globalThis.process?.env?.RENDER==='true')setTimeout(async()=>{
+ const {rows=[]}=await offerFeed()
+ console.log('IPO feed',JSON.stringify({total:rows.length,dated:rows.filter(r=>r.open).length,upcoming:rows.filter(r=>r.status==='Upcoming').length,nse:rows.filter(r=>r.source.includes('NSE')).length,prices:rows.filter(r=>r.high).length,lot:rows.filter(r=>r.lot).length}))
+},3500)
