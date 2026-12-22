@@ -25,6 +25,7 @@ let data=j.data.candles.map(x=>[x[0].slice(0,10),...x.slice(1,6),null]).reverse(
 return {data,price:data.at(-1)[4],date:data.at(-1)[0],prev:data.at(-2)?.[4],source:'Upstox daily'}}
 export default {async fetch(request,env){
 let url=new URL(request.url),s=(url.searchParams.get('q')||'').trim().toUpperCase()
+if(url.pathname==='/market-cues')return json(await marketCues())
 if(url.pathname==='/company')return json(validTicker(s)?await companyReport(s):{})
 if(url.pathname==='/money')return json(await moneyReports())
 if(url.pathname==='/filings')return json(validTicker(s)?await symbolFilings(s):{})
@@ -788,3 +789,95 @@ if(globalThis.process?.env?.RENDER==='true'){
  breadthData().catch(()=>{}).then(()=>priceBatch(new URL('https://swingdesk.local/kite/prices?q=HDFCBANK,ASHOKLEY,BEL'),null))
  .then(r=>r.json()).then(x=>console.log('Quote check '+JSON.stringify(Object.values(x.quotes).map(q=>[q.source,q.date,!!q.bar,!!q.b5,!!q.b60,!!q.prev])))).catch(()=>console.log('Quote check unavailable'))
 }
+
+// Shared market snapshots. A daily candle supplies a session date, never a tick time.
+const cueInstruments={
+ nifty:['NSE_INDEX|Nifty 50','^NSEI'],gift:['GLOBAL_INDEX|SGX NIFTY'],bank:['NSE_INDEX|Nifty Bank','^NSEBANK'],vix:['NSE_INDEX|India VIX','^INDIAVIX'],
+ brent:['GLOBAL_INDICATOR|BZUSD','BZ=F'],gold:[null,'GC=F'],inr:['GLOBAL_INDICATOR|USDINR','INR=X'],wti:['GLOBAL_INDICATOR|CLUSD','CL=F'],sp:['GLOBAL_INDEX|S&P','^GSPC'],nasdaq:[null,'^IXIC']
+}
+const cueCache=new Map()
+let cueTask,cueExpiry=0,cueDebug=globalThis.process?.env?.RENDER==='true'
+const cueNumber=x=>Number(String(x??'').replaceAll(',',''))
+function cueDaily(raw){
+ const days=new Map()
+ for(const [t,o,,,c] of raw||[]){
+ const day=String(t).slice(0,10)
+ if(/^\d{4}-\d\d-\d\d$/.test(day)&&day<=date(Date.now()/1000)&&+c>0&&+o>0)days.set(day,{day,open:+o,close:+c})
+ }
+ return [...days.values()].sort((a,b)=>a.day.localeCompare(b.day))
+}
+async function upCue(key,id){
+ const base='https://api.upstox.com/v3/historical-candle/',enc=encodeURIComponent(key),now=Date.now()/1000
+ const read=async path=>(await(await fetchData(base+path)).json()).data.candles
+ const [daily,intra]=await Promise.allSettled([read(enc+'/days/1/'+date(now)+'/'+date(now-21*86400)),read('intraday/'+enc+'/minutes/1')])
+ const bars=cueDaily(daily.value),last=bars.at(-1)
+ const ticks=(intra.value||[]).filter(r=>r[4]>0&&marketStamp(r[0])>0&&marketStamp(r[0])<=Date.now()).sort((a,b)=>marketStamp(a[0])-marketStamp(b[0]))
+ const tick=ticks.at(-1),time=tick&&marketStamp(tick[0]),d=time&&date(time/1000)
+ if(!tick&&!last)return
+ if(tick&&(!last||last.day<=d)){
+ const prev=bars.filter(b=>b.day<d).at(-1)?.close
+ if(id==='nifty'){
+ const first=ticks.find(t=>date(marketStamp(t[0])/1000)===d)
+ const open=last?.day===d?last.open:(new Date(marketStamp(first[0])+19800000).toISOString().slice(11,16)==='09:15'?+first[1]:null)
+ if(last?.day!==d&&open>0)bars.push({day:d,open,close:+tick[4]})
+ }
+ return {price:+tick[4],prev,day:d,ts:time,source:'Upstox 1m',bars}
+ }
+ return {price:last.close,prev:bars.at(-2)?.close,day:last.day,source:'Upstox daily',bars}
+}
+async function yahooCue(ticker){
+ for(const host of ['query1','query2'])try{
+ const res=await fetch('https://'+host+'.finance.yahoo.com/v8/finance/chart/'+encodeURIComponent(ticker)+'?interval=1d&range=1mo',{headers:{Accept:'application/json','User-Agent':'Mozilla/5.0 (compatible; SwingDesk/1.0)'},signal:AbortSignal.timeout(4600)})
+ if(!res.ok)continue
+ const x=(await res.json()).chart.result[0],m=x.meta,q=x.indicators.quote[0],ts=marketStamp(m.regularMarketTime)
+ if(!(m.regularMarketPrice>0&&ts>0&&ts<=Date.now()+90000))continue
+ const local=t=>new Date((t+(m.gmtoffset||0))*1000).toISOString().slice(0,10)
+ const day=local(m.regularMarketTime),bars=cueDaily(x.timestamp.map((t,i)=>[local(t),q.open[i],0,0,q.close[i]]))
+ return {price:m.regularMarketPrice,ts,day,prev:bars.filter(b=>b.day<day).at(-1)?.close,source:'Yahoo Finance',bars}
+ }catch{}
+}
+async function exchangeCue(id){
+ const gift=id==='gift'
+ const data=await(await fetchData('https://www.nseindia.in/api/'+(gift?'NextApi/apiClient?functionName=getGiftNifty':'allIndices'))).json()
+ const rows=data.data??data
+ const x=gift?(Array.isArray(rows)?rows[0]:rows):rows.find(r=>r.index===({nifty:'NIFTY 50',bank:'NIFTY BANK',vix:'INDIA VIX'})[id])
+ if(gift&&cueDebug)console.log('GIFT fields',Object.keys(x||{}).join(',').slice(0,300))
+ const price=cueNumber(x.last??x.lastPrice??x.ltp??x.LTP??x.lastTradedPrice)
+ const ts=marketStamp(x.timestamp||x.lastUpdateTime||x.timeStamp||x.lastTradeTime||data.timestamp)
+ if(!(price>0&&ts>0&&ts<=Date.now()+90000))return
+ const prev=cueNumber(x.previousClose??x.prevClose??x.prevCls)||null
+ return {price,prev,ts,open:cueNumber(x.open),day:date(ts/1000),source:gift?'NSE IX':'NSE'}
+}
+function cueGaps(bars){
+ return bars.slice(1).map((b,i)=>({day:b.day,prev:bars[i].close,open:b.open})).slice(-5).reverse()
+}
+async function loadCues(){
+ const quotes={},jobs=Object.entries(cueInstruments)
+ await pool(jobs,5,async([id,[key,symbol]])=>{
+ const domestic=['nifty','vix','bank','gift'].includes(id)
+ const tasks=[key&&upCue(key,id),domestic&&exchangeCue(id),symbol&&(!domestic||id==='nifty')&&yahooCue(symbol)]
+ const results=(await Promise.allSettled(tasks)).map(r=>r.value).filter(v=>v?.price>0)
+ if(!results.length&&symbol&&domestic&&id!=='nifty')try{const q=await yahooCue(symbol);if(q)results.push(q)}catch{}
+ const old=cueCache.get(id)
+ const best=results.sort((a,b)=>b.day.localeCompare(a.day)||(b.ts||0)-(a.ts||0))[0]
+ if(!best||old&&(old.day>best.day||old.day===best.day&&(old.ts||0)>(best.ts||0))){
+ if(old)quotes[id]={...old,cached:true}
+ return
+ }
+ const {bars,...quote}=best
+ if(!quote.prev)quote.prev=results.find(x=>x.day===quote.day&&x.prev>0)?.prev
+ if(id==='nifty'){
+ const series=results.filter(x=>x.bars?.length>1).sort((a,b)=>b.bars.at(-1).day.localeCompare(a.bars.at(-1).day))[0]?.bars||[]
+ quote.gaps=cueGaps(series)
+ if(quote.open>0&&quote.prev>0)quote.gaps=[{day:quote.day,open:quote.open,prev:quote.prev},...quote.gaps.filter(g=>g.day<quote.day)].slice(0,5)
+ }
+ cueCache.set(id,quote);quotes[id]=quote
+ })
+ if(cueDebug){console.log('Market cues '+JSON.stringify(Object.fromEntries(jobs.map(([id])=>[id,quotes[id]?[quotes[id].source,quotes[id].day,!!quotes[id].prev,quotes[id].gaps?.length]:'missing']))));cueDebug=false}
+ return {quotes,checked:Date.now()}
+}
+function marketCues(){
+ if(!cueTask||cueExpiry<Date.now()){cueExpiry=Date.now()+60000;cueTask=loadCues().catch(()=>({quotes:{},checked:Date.now()}))}
+ return cueTask
+}
+if(cueDebug)setTimeout(()=>marketCues(),1800)
