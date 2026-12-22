@@ -27,6 +27,7 @@ export default {async fetch(request,env){
 let url=new URL(request.url),s=(url.searchParams.get('q')||'').trim().toUpperCase()
 if(url.pathname==='/ipos')return json(await (request.headers.get('x-swingdesk-auth')===premiumOwner?privateOfferFeed():offerFeed()))
 if(url.pathname==='/market-cues')return json(await marketCues())
+if(url.pathname==='/targets')return json(validTicker(s)?await loadForecast(s):{unavailable:true})
 if(url.pathname==='/company')return json(validTicker(s)?await companyReport(s):{})
 if(url.pathname==='/money')return json(await moneyReports())
 if(url.pathname==='/filings')return json(validTicker(s)?await symbolFilings(s):{})
@@ -1102,3 +1103,42 @@ if(globalThis.process?.env?.RENDER==='true')setTimeout(async()=>{
  const book=await privateOfferFeed()
  console.log('IPO GMP check',JSON.stringify({matched:book.rows.filter(r=>Number.isFinite(r.gmp)).length,upcoming:book.rows.filter(r=>r.status==='Upcoming'&&Number.isFinite(r.gmp)).length,providerTime:!!book.premiums.asOf,available:!book.premiums.unavailable}))
 },6000)
+
+function forecastURL(s){
+ return 'https://stockanalysis.com/quote/nse/'+encodeURIComponent(s)+'/forecast/'
+}
+function analystForecast(html,s){
+ const text=cleanIntel(html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi,' ').replace(/&#x20b9;/gi,'₹').replace(/&ldquo;|&rdquo;|“|”/g,'"'))
+ const price=x=>{const n=Number(String(x||'').replace(/[,₹\s]/g,''));return n>0&&Number.isFinite(n)?n:null}
+ const amount='₹\\s*([\\d,]+(?:\\.\\d+)?)'
+ const grid=text.match(new RegExp('Target\\s+Low\\s+Average\\s+Median\\s+High\\s+Price\\s+'+[amount,amount,amount,amount].join('\\s+'),'i'))
+ const mean=price(grid?.[2]||text.match(new RegExp('average price target of\\s+'+amount,'i'))?.[1])
+ if(!mean)return null
+ const low=price(grid?.[1]||text.match(new RegExp('lowest is\\s+'+amount,'i'))?.[1])
+ const high=price(grid?.[4]||text.match(new RegExp('highest is\\s+'+amount,'i'))?.[1])
+ const median=price(grid?.[3])
+ if(low&&low>mean||high&&high<mean||median&&(low&&median<low||high&&median>high))return null
+ const count=Number(text.match(/According to\s+([0-9]+)\s+analysts?\b/i)?.[1])||null
+ const rating=text.match(/(?:consensus rating of|Analyst Consensus\s*:)\s*["']?(Strong Buy|Buy|Hold|Sell|Strong Sell|Neutral)\b/i)?.[1]||''
+ const stamp=text.match(/price targets? (?:was|were) last updated on\s+([A-Za-z]{3,9} \d{1,2}, 20\d{2})/i)?.[1]
+ const ts=Date.parse(stamp+' UTC')
+ const updated=Number.isFinite(ts)&&ts<=Date.now()?new Date(ts).toISOString().slice(0,10):null
+ return {s,low,mean,median,high,count,rating,updated,checked:Date.now(),url:forecastURL(s)}
+}
+function loadForecast(s){
+ return intelCached('targets:'+s,async()=>{
+ const url=forecastURL(s)
+ try{
+ const response=await fetch(url,{headers:{Accept:'text/html'},signal:AbortSignal.timeout(8500),redirect:'error'})
+ if(response.ok){
+ const data=analystForecast(await response.text(),s)
+ if(data)return data
+ }
+ return {s,url,missing:true}
+ }catch{return {unavailable:true}}
+ },1800000)
+}
+if(globalThis.process?.env?.RENDER==='true')setTimeout(async()=>{
+ const samples=await Promise.all(['LUPIN','PREMIERENE','HDFCBANK'].map(loadForecast))
+ console.log('Forecast check',JSON.stringify(samples.map(t=>[t.s,!!t.mean,!!t.median,!!t.count,!!t.rating,t.updated||null,!!t.unavailable])))
+},8000)
