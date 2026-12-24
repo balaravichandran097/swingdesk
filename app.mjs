@@ -235,9 +235,11 @@ async function kite(request,url,env){
 
 function deliveryRows(html){
  const days=new Map()
- for(const [,tr] of html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)){
- const cells=Array.from(tr.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi),x=>cleanIntel(x[1]))
- if(!/^\d{1,2} [a-z]{3} 20\d\d$/i.test(cells[0]))continue
+ const text=cleanIntel(html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi,' ')).replace(/\s*,\s*/g,',')
+ const rows=[...text.matchAll(/\b(\d{1,2} [a-z]{3} 20\d\d)\s+([\d,]+)\s+([\d,]+)\s+([\d.]+)\s*%/gi)].map(m=>m.slice(1))
+ const summary=text.match(/On (\d{1,2} [a-z]{3} 20\d\d),\s*([\d,]+) of the ([\d,]+) [^.]{1,180}?delivery percentage of ([\d.]+)\s*%/i)
+ if(summary)rows.push(summary.slice(1))
+ for(const cells of rows){
  const t=Date.parse(cells[0]+' UTC')
  if(!Number.isFinite(t)||t>Date.now()+19800000)continue
  const [qty,volume,pct]=cells.slice(1,4).map(intelNum)
@@ -247,10 +249,17 @@ function deliveryRows(html){
  }
  return [...days.values()].sort((a,b)=>b.day.localeCompare(a.day)).slice(0,60)
 }
+async function sigmaDelivery(url,s){
+ const res=await fetch(url,{headers:{Accept:'text/html'},signal:AbortSignal.timeout(10000)})
+ const html=await res.text()
+ const rows=res.ok?deliveryRows(html):[]
+ if(!rows.length&&['BEL','HDFCBANK'].includes(s))console.log('Delivery diagnostics',s,res.status,html.length,html.match(/<title[^>]*>([^<]{0,80})/i)?.[1],html.match(/<tr/gi)?.length,cleanIntel(html.match(/<tr[^>]*>[\s\S]*?20\d\d[\s\S]*?<\/tr>/i)?.[0]).slice(-130))
+ return rows
+}
 function deliveryFeed(s){
  return intelCached('delivery:'+s,async()=>{
  const url='https://stocksigma.ai/company/'+encodeURIComponent(s)+'/delivery'
- const [report,extra]=await Promise.all([nseReport(s).catch(()=>null),fetchData(url).then(r=>r.text()).then(deliveryRows).catch(()=>[])])
+ const [report,extra]=await Promise.all([nseReport(s).catch(()=>null),sigmaDelivery(url,s).catch(e=>{console.log('Delivery diagnostics',String(e.message).slice(0,80));return []})])
  const rows=new Map(extra.map(r=>[r.day,r]))
  const b=report?.data?.[0]
  if(b&&b[6]!=null&&report.delivered!=null&&b[5]>0&&Math.abs(100*report.delivered/b[5]-b[6])<=.011)rows.set(b[0],{day:b[0],qty:report.delivered,volume:b[5],pct:b[6],source:'NSE'})
