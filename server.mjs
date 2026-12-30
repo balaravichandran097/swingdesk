@@ -346,13 +346,142 @@ async function personalBroker(req,res,id,uid){
  }catch{return send(res,200,{error:'Broker data unavailable. Check token expiry, API permissions and quote access. Holdings unchanged.'})}
 }
 
+const depthCache=new Map()
+async function kiteDepth(req,id,uid,{kind,account,s,exp,strikes,lot}){
+ const unavailable={message:'Connect Zerodha with market data access in this portfolio.'}
+ if(!portfolioId(account)||!['kite','zerodha'].includes(kind)||!Array.isArray(strikes)||strikes.length>12||!strikes.every(x=>x>0&&Number.isFinite(x))||typeof s!=='string'||!/^[-A-Z0-9&.]{1,40}$/.test(s))return unavailable
+ let session
+ if(kind==='kite'){
+ const c=req.headers.cookie?.split(';').map(x=>x.trim()).find(x=>x.startsWith('__Host-swingkite='))
+ if(!c)return unavailable
+ const k=unseal(uid+':kite',c.split('=')[1])
+ if(k.account!==account||!(k.expires>Date.now())||k.key!==process.env.KITE_API_KEY)return unavailable
+ session={apiKey:k.key,access:k.access}
+ }else{
+ const scope=digest(id)+':'+uid+':'+account+':zerodha',v=brokerSessions.get(scope)
+ if(!v||v.until<=Date.now())return unavailable
+ session=unseal(scope,v.sealed)
+ }
+ const headers={'X-Kite-Version':'3',Authorization:'token '+session.apiKey+':'+session.access}
+ const read=async path=>{
+ const r=await fetch('https://api.kite.trade/'+path,{headers,redirect:'error',signal:AbortSignal.timeout(9500)})
+ if(!r.ok)throw Error()
+ return r
+ }
+ const exchange=s.startsWith('MCX-')?'MCX':'NFO',name=s.replace(/^MCX-/,'')
+ const today=new Date(Date.now()+19800000).toISOString().slice(0,10)
+ let cached=depthCache.get(exchange)
+ if(cached?.day!==today){
+ const csv=await(await read('instruments/'+exchange)).text()
+ const symbols=new Map()
+ for(const line of csv.split(/\r?\n/)){
+ const [,,symbol,root,,expiry,strike,,size,type,,ex]=line.replaceAll('"','').split(',')
+ if(ex!==exchange||!['CE','PE'].includes(type))continue
+ const key=[root,expiry,+strike,+size,type].join('|')
+ symbols.set(key,symbols.has(key)?null:ex+':'+symbol)
+ }
+ cached={day:today,symbols};depthCache.set(exchange,cached)
+ }
+ const lookup=new Map(),params=new URLSearchParams()
+ for(const strike of strikes)for(const type of ['CE','PE']){
+ const key=cached.symbols.get([name,exp,strike,lot,type].join('|'))
+ if(key){lookup.set(key,strike+type);params.append('i',key)}
+ }
+ if(!lookup.size)return {message:'No exact Kite symbol, lot and expiry match.'}
+ const {data}=await(await read('quote?'+params)).json(),quotes={}
+ for(const [key,k] of lookup){
+ const row=data?.[key],buy=row?.depth?.buy?.[0],sell=row?.depth?.sell?.[0]
+ const ts=Date.parse(String(row?.timestamp).replace(' ','T')+'+05:30')
+ if(ts&&buy?.quantity>0&&sell?.quantity>0)quotes[k]={ts,bid:buy.price,ask:sell.price,buy:buy.quantity,sell:sell.quantity}
+ }
+ return {quotes,message:Object.keys(quotes).length?'':'No two-sided quotes available.'}
+}
+const workerText=`self.addEventListener('push',e=>e.waitUntil(self.registration.showNotification('SwingDesk',{body:'Review your saved risk alerts in SwingDesk.',tag:'desk-review',data:'/'})))
+self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))})`
+let pushInit
+async function pushDB(){
+ const pg=await database()
+ pushInit??=(async()=>{
+ await pg.query('CREATE TABLE IF NOT EXISTS desk_push_keys (id int PRIMARY KEY, encrypted text NOT NULL); CREATE TABLE IF NOT EXISTS desk_push (sid text PRIMARY KEY REFERENCES desk_sessions(token_hash) ON DELETE CASCADE, endpoint_hash text UNIQUE, encrypted text NOT NULL, sent text, checked timestamptz)')
+ const push=(await import('web-push')).default
+ await pg.query('INSERT INTO desk_push_keys VALUES(1,$1) ON CONFLICT DO NOTHING',[seal('push-keys',push.generateVAPIDKeys())])
+ const keys=unseal('push-keys',(await pg.query('SELECT encrypted FROM desk_push_keys WHERE id=1')).rows[0].encrypted)
+ push.setVapidDetails('https://swingdesk-nr4g.onrender.com/',keys.publicKey,keys.privateKey)
+ return {pg,push,key:keys.publicKey}
+ })().catch(e=>{pushInit=null;throw e})
+ return pushInit
+}
+function pushValid(sub){
+ try{
+ const u=new URL(sub.endpoint)
+ return u.protocol==='https:'&&!u.port&&!u.username&&!u.password&&/^(fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|([a-z0-9-]+\.)?push\.apple\.com|[a-z0-9-]+\.notify\.windows\.com)$/.test(u.hostname)&&u.pathname.length>5&&typeof sub.keys.auth==='string'&&typeof sub.keys.p256dh==='string'
+ }catch{return false}
+}
+async function backgroundConfig(id,body){
+ const {pg,push,key}=await pushDB(),sid=digest(id)
+ if(body.op==='off'){await pg.query('DELETE FROM desk_push WHERE sid=$1',[sid]);return {off:true}}
+ if(body.op==='status'){
+ const row=(await pg.query('SELECT encrypted,checked,sent FROM desk_push WHERE sid=$1',[sid])).rows[0]
+ const saved=row&&unseal(sid,row.encrypted),sent=JSON.parse(row?.sent||'{}')
+ const hits=(sent.hits||[]).map(k=>{
+ if(k.startsWith('e'))return 'Expiry '+k.slice(1)
+ const r=saved.rules[+k.slice(1)]
+ return r.s+(r.dir>0?' ≥ ':' ≤ ')+r.v
+ })
+ return {key,active:!!row,account:saved?.account,checked:row?.checked,day:sent.day,hits}
+ }
+ const {account,sub,rules,expiries}=body
+ if(body.op!=='save'||!portfolioId(account)||!pushValid(sub)||!Array.isArray(rules)||!Array.isArray(expiries)||rules.length>60||expiries.length>60||!rules.every(r=>/^[A-Z0-9&.-]{1,30}$/.test(r.s)&&[1,-1].includes(r.dir)&&Number.isFinite(r.v)&&r.v>0)||!expiries.every(e=>/^\d{4}-\d\d-\d\d$/.test(e)))return {error:'Invalid subscription or more than 60 thresholds or expiries.'}
+ const encrypted=seal(sid,{account,sub,rules,expiries})
+ await pg.query('DELETE FROM desk_push WHERE endpoint_hash=$1 AND sid<>$2',[digest(sub.endpoint),sid])
+ await pg.query('INSERT INTO desk_push (sid,endpoint_hash,encrypted) VALUES($1,$2,$3) ON CONFLICT (sid) DO UPDATE SET endpoint_hash=$2,encrypted=$3,sent=NULL,checked=NULL',[sid,digest(sub.endpoint),encrypted])
+ return {active:true}
+}
+function pushSignals(data,quotes,now){
+ const day=new Date(now+19800000).toISOString().slice(0,10)
+ const hits=data.rules.flatMap(({s,v,dir},i)=>{
+ const q=quotes[s]
+ return q?.price>0&&q.ts<=now+5000&&now-q.ts<180000&&(q.price-v)*dir>=0?['r'+i]:[]
+ })
+ for(const e of data.expiries)if(e>=day&&Date.parse(e)-Date.parse(day)<=3*864e5)hits.push('e'+e)
+ return {day,hits}
+}
+let lastRun=0,pushBusy=false
+async function checkBackground(){
+ const now=Date.now(),local=new Date(now+19800000),m=local.getUTCHours()*60+local.getUTCMinutes()
+ if(!cloudReady||pushBusy||now-lastRun<115000||local.getUTCDay()%6===0||m<555||m>935)return
+ lastRun=now;pushBusy=true
+ try{
+ const {pg,push}=await pushDB()
+ const {rows}=await pg.query('SELECT p.* FROM desk_push p JOIN desk_sessions s ON p.sid=s.token_hash JOIN desk_users u ON s.user_id=u.id WHERE s.epoch=u.epoch AND s.expires>now()')
+ for(const row of rows)try{
+ const data=unseal(row.sid,row.encrypted),symbols=[...new Set(data.rules.map(r=>r.s))],quotes={}
+ for(let i=0;i<symbols.length;i+=15){
+ const request=new Request('https://swingdesk.local/kite/prices?q='+encodeURIComponent(symbols.slice(i,i+15).join(',')),{headers:{'x-swingdesk-auth':'background'}})
+ const result=await app.fetch(request,{})
+ Object.assign(quotes,(await result.json()).quotes)
+ }
+ const {day,hits}=pushSignals(data,quotes,Date.now()),old=JSON.parse(row.sent||'{}')
+ const sent=new Set(old.day===day?old.hits:[]),fresh=hits.filter(x=>!sent.has(x))
+ if(fresh.length){
+ await push.sendNotification(data.sub,JSON.stringify({review:true}),{TTL:300,timeout:8000})
+ fresh.forEach(x=>sent.add(x))
+ }
+ await pg.query('UPDATE desk_push SET checked=now(),sent=$2 WHERE sid=$1 AND encrypted=$3',[row.sid,JSON.stringify({day,hits:[...sent]}),row.encrypted])
+ }catch(e){if([404,410].includes(e.statusCode))await pg.query('DELETE FROM desk_push WHERE sid=$1 AND encrypted=$2',[row.sid,row.encrypted])}
+ }finally{pushBusy=false}
+}
+setInterval(()=>checkBackground().catch(()=>{}),120000).unref()
+
 createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store')
   res.setHeader('X-Content-Type-Options','nosniff')
   res.setHeader('X-Frame-Options','DENY')
   res.setHeader('Referrer-Policy','no-referrer')
   try{
-    const post=req.method==='POST'&&['/login','/logout','/register','/reset','/recovery','/change','/logout-all','/cloud','/broker','/kite/sync','/kite/disconnect'].includes(req.url)&&req.headers['x-swingdesk']==='1'&&req.headers['sec-fetch-site']!=='cross-site'
+    if(req.method==='GET'&&req.url==='/desk-worker.js'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(workerText)}
+    if(req.method==='POST'&&req.url==='/scheduled-review'){await checkBackground();res.writeHead(204);return res.end()}
+    const post=req.method==='POST'&&['/depth','/background','/login','/logout','/register','/reset','/recovery','/change','/logout-all','/cloud','/broker','/kite/sync','/kite/disconnect'].includes(req.url)&&req.headers['x-swingdesk']==='1'&&req.headers['sec-fetch-site']!=='cross-site'
     if(!post&&!['GET','HEAD'].includes(req.method)){res.writeHead(405);return res.end()}
     if(req.url==='/healthz'){res.writeHead(200,{'Content-Type':'text/plain'});return res.end('ok')}
     if(req.url==='/login'&&post&&!cloudReady)return failure(res,503,'Database configuration required.')
@@ -374,6 +503,13 @@ createServer(async(req,res)=>{
     }
     const uid=session.id
     if(post&&req.headers['x-desk-user']!==uid)return failure(res,409,'Account changed. Reload this tab.')
+    if(post&&['/depth','/background'].includes(req.url)){
+      let chunks=[],bytes=0
+      for await(const b of req){bytes+=b.length;if(bytes>16384)return failure(res,413,'Too large');chunks.push(b)}
+      const body=JSON.parse(Buffer.concat(chunks).toString())
+      if(req.url==='/depth')return send(res,200,await kiteDepth(req,id,uid,body).catch(()=>({message:'Depth unavailable. Verify your Kite session and quote access.'})))
+      return send(res,200,await backgroundConfig(id,body))
+    }
     if(req.url==='/session')return send(res,200,{remaining:session.expires.getTime()-Date.now(),uid})
     if((post&&req.url==='/broker')||(!post&&req.method==='GET'&&req.url.split('?')[0]==='/angel/return'))return await personalBroker(req,res,id,uid)
     if(post&&req.url==='/logout-all'){
