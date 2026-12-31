@@ -1065,6 +1065,7 @@ function packet(source,time,price,prev,ohlc,volume,trade){
  if(o>0&&l>0&&h>=Math.max(o,+price)&&l<=Math.min(o,+price)&&+volume>=0)quote.bar=[date(ts/1000),o,h,l,+price,+volume,null]
  return quote
 }
+const moverTicks=new Map()
 const publicSnapshots=new Map()
 async function cachedSnapshots(key,read,ttl=12000){
  const old=publicSnapshots.get(key)
@@ -1131,12 +1132,23 @@ async function priceBatch(url,session){
  if(priorCloseSession!==day&&globalThis.process?.env?.RENDER==='true')breadthData().catch(()=>{})
  const maps=await Promise.all(['NIFTY 500','NIFTY 50','NIFTY TOTAL MARKET'].map(indexPrices))
  for(const s of symbols)for(const map of maps)add(s,map?.get(s))
- const missing=symbols.filter(stale)
- await Promise.race([pool(missing.slice(0,15),4,async s=>{
- const minute=await minutePrice(s)
- add(s,minute)
+ for(const s of symbols){
+ const tick=moverTicks.get(s)
+ if(tick&&date(tick.ts/1000)===day)add(s,tick)
+ }
+ const missing=symbols.filter(stale),deadline=Date.now()+7800
+ await Promise.race([pool(missing,5,async s=>{
+ if(Date.now()>deadline)return
+ let minute=await minutePrice(s)
+ if(!minute&&!quotes[s])minute=await cachedSnapshots('bar5:'+s,async()=>{
+ const frame=await upIntraday(s,true)
+ const bar=frame.a.findLast(x=>marketStamp(x[0]+':00+05:30')<=Date.now()&&x[0].slice(0,10)===day)
+ if(bar)return packet('Upstox 5m',bar[0]+':00+05:30',bar[4])
+ },60000)
+ if(minute&&quotes[s]===moverTicks.get(s)&&minute.ts===quotes[s]?.ts)quotes[s]={...minute,prev:quotes[s].prev}
+ else add(s,minute)
  if(!minute||Date.now()-minute.ts>125000)await Promise.all([publicPrice(s),delayedPrice(s)].map(p=>p.then(q=>add(s,q))))
- }),new Promise(r=>{const timer=setTimeout(r,5200);timer.unref?.()})])
+ }),new Promise(r=>{const timer=setTimeout(r,8300);timer.unref?.()})])
  }
  if(priorCloseSession===date(Date.now()/1000)){
  for(const [s,q] of Object.entries(quotes)){
@@ -1150,7 +1162,7 @@ async function minutePrice(s){
  const id=(await master()).find(x=>x[0]===s)?.[2]
  if(!id)return
  const url='https://api.upstox.com/v3/historical-candle/intraday/NSE_EQ%7C'+encodeURIComponent(id)+'/minutes/1'
- const rows=(await(await fetchData(url)).json()).data.candles.filter(x=>date(Date.parse(x[0])/1000)===date(Date.now()/1000)&&x[4]>0).sort((a,b)=>Date.parse(a[0])-Date.parse(b[0]))
+ const rows=(await(await fetchData(url)).json()).data.candles.filter(x=>marketStamp(x[0])<=Date.now()&&date(marketStamp(x[0])/1000)===date(Date.now()/1000)&&x[4]>0).sort((a,b)=>Date.parse(a[0])-Date.parse(b[0]))
  const last=rows.at(-1)
  if(!last)return
  const q=packet('Upstox 1m',last[0],last[4],null,[rows[0][1],Math.max(...rows.map(x=>+x[2])),Math.min(...rows.map(x=>+x[3]))],rows.reduce((v,x)=>v+Number(x[5]),0))
@@ -1207,6 +1219,8 @@ if(globalThis.process?.env?.RENDER==='true')setTimeout(async()=>{
  try{
  const result=await Promise.all(['500','50','EQ'].map(marketLeaders))
  console.log('Movers coverage',JSON.stringify(result.map(m=>[m.scope,m.day,m.total,m.up,m.down,m.provider])))
+ const check=await(await priceBatch(new URL('https://swingdesk.local/kite/prices?q=HDFCBANK,ASHOKLEY,BEL,BSE,LUPIN'),null)).json()
+ console.log('Audit quotes',JSON.stringify(Object.entries(check.quotes).map(([s,q])=>[s,q.source,q.date])))
  }catch{console.log('Movers coverage unavailable')}
 },5000)
 
@@ -1251,6 +1265,10 @@ async function dailyLeaders(){
  if(latest<date(now)&&new Date(now*1000+19800000).getUTCDay()%6)try{
  const url='https://api.upstox.com/v3/historical-candle/intraday/NSE_EQ%7C'+encodeURIComponent(id)+'/minutes/1'
  const ticks=(await(await fetchData(url)).json()).data.candles.filter(x=>x[4]>0&&x[0].slice(0,10)===date(now)&&marketStamp(x[0])<=Date.now()).sort((a,b)=>marketStamp(b[0])-marketStamp(a[0]))
+ if(ticks.length){
+ const tick=packet('Upstox 1m',ticks[0][0],ticks[0][4],a[0][4])
+ if(tick)moverTicks.set(s,tick)
+ }
  if(ticks.length)intraday.push([s,+ticks[0][4],+a[0][4],date(now),'Upstox',marketStamp(ticks[0][0])])
  }catch{}
  return
