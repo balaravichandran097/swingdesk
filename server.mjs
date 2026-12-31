@@ -150,7 +150,7 @@ async function readSession(id){
  const {rows:[session]}=await pg.query('SELECT u.id,u.username,u.epoch,u.recovery_hash IS NOT NULL AS recovery,s.expires FROM desk_sessions s JOIN desk_users u ON s.user_id=u.id AND u.epoch=s.epoch WHERE s.token_hash=$1 AND s.expires>now()',[digest(id)])
  return session
 }
-const loginPage=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · SwingDesk</title>
+const loginPage=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · HedgeDesk</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font:15px system-ui,sans-serif;background:#090c11;color:#f2f4fa;min-height:100svh;display:grid;place-items:center;padding:20px;--card:#11151d;--line:#2b3343;--muted:#aab5c6;--accent:#aaa7ff;--field:#0b0f16;color-scheme:dark}
 body.light{background:#f3f5fa;color:#151a2b;--card:white;--field:white;--muted:#536178;--accent:#5346bd;--line:#d4dbe6;color-scheme:light}
@@ -169,7 +169,7 @@ form button:hover,#continue:hover{background:#d6ff91}
 input:focus-visible{outline-offset:1px}
 header{font-size:22px}nav{margin:7px 0 10px;flex-wrap:wrap}
 </style><body><main>
-<header><svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true"><rect width="34" height="34" rx="10" fill="#c5f66b"/><path d="M8 19l6-10h12l-3 5h-6l-3 5H8Zm18-4-6 10H8l3-5h6l3-5h6Z" fill="#13201c"/></svg>SwingDesk</header>
+<header><svg width="34" height="34" viewBox="0 0 34 34" fill="none" aria-hidden="true"><rect width="34" height="34" rx="10" fill="#c5f66b"/><path d="M17 5 6 9v7q0 8 11 14 11-6 11-14V9ZM15 11v5h4v-5h3v13h-3v-5h-4v5h-3V11Z" fill="#13201c"/></svg>HedgeDesk</header>
 <h1 id="heading">Sign in</h1><p id="intro">Access your private trading dashboard.</p>
 <form method="post" action="/login">
 <label for="user">Username</label><input id="user" name="username" autocomplete="username" maxlength="32" required autofocus>
@@ -179,7 +179,7 @@ header{font-size:22px}nav{margin:7px 0 10px;flex-wrap:wrap}
 <p role="alert" id="error"></p><button id="submit">Sign in</button></form>
 <section id="result" hidden><label for="key">One-time recovery code</label><input id="key" readonly onclick="this.select()" autocomplete="off"><button id="continue">I saved it · Sign in</button></section>
 <nav><button id="signup">Create account</button><button id="forgot">Forgot password?</button><button id="back" hidden>Back to sign in</button></nav>
-<small id="help">Use your SwingDesk password. Zerodha sign-in is separate.</small></main>
+<small id="help">Use your HedgeDesk password. Zerodha sign-in is separate.</small></main>
 <script>
 const el=id=>document.getElementById(id)
 let mode='login'
@@ -396,7 +396,7 @@ async function kiteDepth(req,id,uid,{kind,account,s,exp,strikes,lot}){
  }
  return {quotes,message:Object.keys(quotes).length?'':'No two-sided quotes available.'}
 }
-const workerText=`self.addEventListener('push',e=>e.waitUntil(self.registration.showNotification('SwingDesk',{body:'Review your saved risk alerts in SwingDesk.',tag:'desk-review',data:'/'})))
+const workerText=`self.addEventListener('push',e=>e.waitUntil(self.registration.showNotification('HedgeDesk',{body:'Review your saved risk alerts in HedgeDesk.',tag:'desk-review',data:'/'})))
 self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))})`
 let pushInit
 async function pushDB(){
@@ -499,7 +499,7 @@ createServer(async(req,res)=>{
         return res.end(loginPage)
       }
       if(!post&&(req.url.startsWith('/kite/return')||req.url.startsWith('/angel/return'))){res.writeHead(303,{Location:'/login'});return res.end()}
-      return failure(res,401,'Sign in to SwingDesk')
+      return failure(res,401,'Sign in to HedgeDesk')
     }
     const uid=session.id
     if(post&&req.headers['x-desk-user']!==uid)return failure(res,409,'Account changed. Reload this tab.')
